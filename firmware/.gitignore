@@ -1,0 +1,7 @@
+build/
+__pycache__/
+/rak5205-custom/doc/
+*.TMP
+*.uvoptx
+*.EliteBook
+*.wanglb

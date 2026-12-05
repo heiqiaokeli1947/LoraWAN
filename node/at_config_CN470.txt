@@ -1,0 +1,31 @@
+# RAK5205-L CN470 AT 配置
+# 串口：115200 8N1，每条命令以 CRLF 结尾
+# 上电前必须接好 LoRa 天线和 GPS 天线
+# 如果回复 "Wake up"，说明模块刚唤醒，重发一次命令
+
+# 1. 确认固件为低频 L 版（版本号应以 .L 结尾）
+at+get_config=device:version
+
+# 2. 网络参数
+at+set_config=lora:work_mode:0
+at+set_config=lora:region:CN470
+at+set_config=lora:join_mode:0
+at+set_config=lora:class:0
+
+# 3. OTAA 三要素（DevEUI 用模块自带，AppEUI/AppKey 由 ChirpStack 生成）
+at+set_config=lora:dev_eui:<DEV_EUI>
+at+set_config=lora:app_eui:<APP_EUI>
+at+set_config=lora:app_key:<APP_KEY>
+
+# 4. 上报策略
+at+set_config=lora:send_interval:1:300
+at+set_config=lora:confirm:0
+at+set_config=lora:adr:1
+
+# 5. GPS：室外移动节点用 1；固定室内节点改成 0 省电
+at+set_config=device:gps:1
+at+set_config=device:gps_timeout:60
+at+set_config=device:gps_format:1
+
+# 6. 入网
+at+join

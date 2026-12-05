@@ -1,0 +1,263 @@
+package lan.lorawan;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import jakarta.annotation.PreDestroy;
+import java.security.MessageDigest;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.time.Duration;
+import java.time.OffsetDateTime;
+import java.time.ZoneOffset;
+import java.util.ArrayList;
+import java.util.Base64;
+import java.util.HexFormat;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
+import org.eclipse.paho.client.mqttv3.MqttClient;
+import org.eclipse.paho.client.mqttv3.MqttConnectOptions;
+import org.eclipse.paho.client.mqttv3.persist.MemoryPersistence;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.dao.DuplicateKeyException;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.http.HttpStatus;
+import org.springframework.scheduling.annotation.Scheduled;
+import org.springframework.stereotype.Service;
+import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.PathVariable;
+import org.springframework.web.bind.annotation.RequestParam;
+import org.springframework.web.bind.annotation.RestController;
+import org.springframework.web.server.ResponseStatusException;
+
+@Service
+@RestController
+public class Telemetry {
+    private static final Logger LOG = LoggerFactory.getLogger(Telemetry.class);
+    private final JdbcTemplate database;
+    private final Devices devices;
+    private final ObjectMapper json;
+    private final MqttClient mqtt;
+    private final String topic;
+    private final GatewayDirectory gatewayDirectory;
+    private volatile boolean subscribed;
+
+    public Telemetry(JdbcTemplate database, Devices devices, ObjectMapper json,
+                     @Value("${monitor.broker}") String broker,
+                     @Value("${monitor.application}") String application,
+                     GatewayDirectory gatewayDirectory) throws Exception {
+        this.database = database;
+        this.devices = devices;
+        this.json = json;
+        mqtt = new MqttClient(broker, "sensor-monitor-" + UUID.randomUUID(), new MemoryPersistence());
+        topic = "application/" + application + "/device/+/event/up";
+        this.gatewayDirectory = gatewayDirectory;
+    }
+
+    @Scheduled(fixedDelay = 5000)
+    void connect() {
+        if (mqtt.isConnected() && subscribed) return;
+        subscribed = false;
+        try {
+            if (!mqtt.isConnected()) {
+                var options = new MqttConnectOptions();
+                options.setConnectionTimeout(4);
+                options.setKeepAliveInterval(15);
+                mqtt.connect(options);
+            }
+            mqtt.subscribe(topic, 1, (name, message) -> ingest(name, message.getPayload()));
+            subscribed = true;
+        } catch (Exception error) {
+            LOG.warn("MQTT connection or subscription unavailable: {}", error.getMessage());
+        }
+    }
+
+    void ingest(String topic, byte[] payload) {
+        try {
+            String eui = topic.split("/")[3].toLowerCase(java.util.Locale.ROOT);
+            if (!Devices.validId(eui)) return;
+            JsonNode event = json.readTree(payload);
+            int port = event.path("fPort").asInt(-1);
+            if (!Rak5205.supportsPort(port) || !event.path("fCnt").canConvertToInt()) return;
+            String data = event.path("data").asText();
+            byte[] bytes = Base64.getDecoder().decode(data);
+            var metrics = Rak5205.decode(port, bytes);
+            if (metrics.isEmpty()) return;
+            devices.discover(eui);
+            int frame = event.path("fCnt").asInt();
+            String address = event.path("devAddr").asText("");
+            String digest = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes));
+            String key = eui + ":" + address + ":" + frame + ":" + digest;
+            var gateways = new ArrayList<Gateway>();
+            for (JsonNode rx : event.path("rxInfo")) {
+                gateways.add(new Gateway(rx.path("gatewayID").asText(),
+                        number(rx.path("rssi")), number(rx.path("loRaSNR"))));
+            }
+            database.update("""
+                    INSERT INTO readings(event_key, device, recorded_at, frame, metrics, gateways, gps_fix, fport)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """, key, eui, OffsetDateTime.now(ZoneOffset.UTC), frame,
+                    json.writeValueAsString(metrics), json.writeValueAsString(gateways), metrics.containsKey("latitude"), port);
+        } catch (DuplicateKeyException ignored) {
+            // MQTT redelivery of an already persisted uplink.
+        } catch (Exception error) {
+            LOG.warn("Could not store a sensor uplink: {}", error.toString());
+        }
+    }
+
+    private static Double number(JsonNode value) {
+        return value.isNumber() ? value.asDouble() : null;
+    }
+
+    @GetMapping("/api/dashboard")
+    public Dashboard dashboard() {
+        var sensors = devices.list().stream().map(device -> {
+            var readings = database.query("""
+                SELECT recorded_at, frame, metrics, gateways, fport FROM readings
+                WHERE device = ? ORDER BY id DESC LIMIT 48
+                """, this::reading, device.id());
+            Map<String, Metric> latest = new LinkedHashMap<>();
+            String firmware = readings.isEmpty() ? "unknown" : firmwareOf(readings.get(0));
+            for (Reading reading : readings) {
+                if (!firmware.equals(firmwareOf(reading))) break;
+                reading.metrics().fields().forEachRemaining(field ->
+                        latest.putIfAbsent(field.getKey(), new Metric(field.getValue(), reading.time())));
+            }
+            var positions = database.query("""
+                SELECT recorded_at, metrics FROM readings
+                WHERE device = ? AND gps_fix = TRUE ORDER BY id DESC LIMIT 1
+                """, (row, index) -> new Position(row.getObject(1, OffsetDateTime.class),
+                    parse(row.getString(2))), device.id());
+            return new Sensor(device, groupLegacy(readings), latest,
+                    positions.stream().findFirst().orElse(null), firmware);
+        }).toList();
+        return new Dashboard(mqtt.isConnected() && subscribed, sensors, gatewayDirectory.names());
+    }
+
+    @GetMapping("/api/map/gateways")
+    public List<GatewayDirectory.Location> gateways() {
+        return gatewayDirectory.locations();
+    }
+
+    @GetMapping("/api/map/devices/{device}/history")
+    public History history(@PathVariable String device, @RequestParam OffsetDateTime from,
+                           @RequestParam OffsetDateTime to) {
+        if (!devices.exists(device)) {
+            throw new ResponseStatusException(HttpStatus.NOT_FOUND);
+        }
+        if (!from.isBefore(to) || Duration.between(from, to).compareTo(Duration.ofDays(7)) > 0) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Select a range of up to seven days");
+        }
+        int limit = 10_000;
+        var rows = database.query("""
+                SELECT recorded_at, frame, metrics, gateways, fport FROM readings
+                WHERE device = ? AND recorded_at >= ? AND recorded_at <= ?
+                ORDER BY recorded_at DESC, id DESC LIMIT ?
+                """, this::reading,
+                device, from, to, limit + 1);
+        return new History(groupLegacy(rows.subList(0, Math.min(rows.size(), limit))),
+                rows.size() > limit);
+    }
+
+    private Reading reading(ResultSet row, int index) throws SQLException {
+        return new Reading(row.getObject(1, OffsetDateTime.class), row.getInt(2),
+                parse(row.getString(3)), decodeGatewayIds(parse(row.getString(4))), row.getObject(5, Integer.class));
+    }
+
+    private static String firmwareOf(Reading reading) {
+        if (reading.port() != null) return reading.port() == 8 ? "factory" : "custom";
+        JsonNode metrics = reading.metrics();
+        // Historical rows precede fPort persistence. Factory reports combine
+        // the onboard metrics, whereas the custom format carries HDC1080 or separate frames.
+        return !metrics.has("externalTemperature") && metrics.has("battery")
+                && metrics.has("accelerationX") && metrics.has("temperature") ? "factory" : "custom";
+    }
+
+    private List<Reading> groupLegacy(List<Reading> rows) {
+        var result = new ArrayList<Reading>();
+        for (int i = 0; i < rows.size(); i++) {
+            Reading newest = rows.get(i);
+            if (i + 3 >= rows.size() || !isLegacyCycle(rows.subList(i, i + 4))) {
+                result.add(newest);
+                continue;
+            }
+            var metrics = json.createObjectNode();
+            var gateways = new LinkedHashMap<String, Gateway>();
+            for (int part = i; part < i + 4; part++) {
+                Reading reading = rows.get(part);
+                reading.metrics().fields().forEachRemaining(field -> metrics.set(field.getKey(), field.getValue()));
+                reading.gateways().forEach(gateway -> gateways.putIfAbsent(gateway.id(), gateway));
+            }
+            result.add(new Reading(newest.time(), newest.frame(), metrics, List.copyOf(gateways.values()), null));
+            i += 3;
+        }
+        return result;
+    }
+
+    private static boolean isLegacyCycle(List<Reading> frames) {
+        for (int i = 0; i < frames.size(); i++) {
+            Integer port = frames.get(i).port();
+            if (port != null && port != 6 - i) return false;
+        }
+        var gas = frames.get(0).metrics();
+        var environment = frames.get(1).metrics();
+        var acceleration = frames.get(2).metrics();
+        var battery = frames.get(3).metrics();
+        if (!(gas.size() == 1 && gas.has("gasResistance")
+                && (environment.has("temperature") || environment.has("externalTemperature"))
+                && !environment.has("battery") && !environment.has("gasResistance")
+                && acceleration.size() == 3 && acceleration.has("accelerationX")
+                && acceleration.has("accelerationY") && acceleration.has("accelerationZ")
+                && battery.size() == (battery.has("gpsSpeed") ? 2 : 1) && battery.has("battery"))) return false;
+        for (int i = 1; i < frames.size(); i++) {
+            Reading previous = frames.get(i - 1);
+            Reading earlier = frames.get(i);
+            var gap = Duration.between(earlier.time(), previous.time());
+            if (previous.frame() - earlier.frame() != 1 || gap.isNegative()
+                    || gap.compareTo(Duration.ofSeconds(12)) > 0) return false;
+        }
+        return true;
+    }
+
+    private JsonNode parse(String value) {
+        try {
+            return json.readTree(value);
+        } catch (Exception error) {
+            throw new IllegalStateException("Invalid stored JSON", error);
+        }
+    }
+
+    private List<Gateway> decodeGatewayIds(JsonNode values) {
+        var gateways = new ArrayList<Gateway>();
+        for (JsonNode gateway : values) {
+            String id = gateway.path("id").asText();
+            try {
+                byte[] decoded = Base64.getDecoder().decode(id);
+                if (decoded.length == 8) id = HexFormat.of().formatHex(decoded);
+            } catch (IllegalArgumentException ignored) {
+                // Retain IDs already expressed as hex or supplied in another format.
+            }
+            gateways.add(new Gateway(id, number(gateway.path("rssi")), number(gateway.path("snr"))));
+        }
+        return gateways;
+    }
+
+    @PreDestroy
+    void close() throws Exception {
+        if (mqtt.isConnected()) mqtt.disconnect();
+        mqtt.close();
+    }
+
+    record Device(String id, String name, String port) {}
+    record Gateway(String id, Double rssi, Double snr) {}
+    record Reading(OffsetDateTime time, int frame, JsonNode metrics, List<Gateway> gateways, Integer port) {}
+    record Metric(JsonNode value, OffsetDateTime time) {}
+    record Position(OffsetDateTime time, JsonNode metrics) {}
+    record Sensor(Device device, List<Reading> readings, Map<String, Metric> latestMetrics,
+                  Position lastPosition, String firmware) {}
+    record Dashboard(boolean mqttConnected, List<Sensor> sensors, Map<String, String> gateways) {}
+    record History(List<Reading> readings, boolean truncated) {}
+}

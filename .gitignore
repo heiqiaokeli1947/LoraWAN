@@ -1,0 +1,7 @@
+data/
+node/devices.csv
+*.log
+.env
+/docs/images/gps-track-raw.png
+/docs/images/gps-track-smoothed.png
+/docs/本地轨迹对比.md

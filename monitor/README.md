@@ -1,0 +1,59 @@
+# CN470 双网关监控
+
+现网拓扑及节点、固件和排障说明见[系统设计与运维](../系统设计与运维.md)。
+
+Vue 3 前端与 Spring Boot API 分开开发。生产包由 Spring Boot 同时提供前端静态文件和同源 API。页面每 3 秒刷新一次，自动适配屏幕宽度，也可以手动选择手机或电脑模式。
+
+## 网络拓扑
+
+主节点为树莓派 4（192.168.30.203）。它运行 ChirpStack v3、Mosquitto、Gateway Bridge 和监控服务。树莓派 3（192.168.30.153）的 packet forwarder 仍发往本机 Gateway Bridge，Bridge 订阅和发布到主节点的 Mosquitto。两台网关和三个终端在主节点的 ChirpStack 中注册，终端归应用 `app`（ID 2）。副节点原有 ChirpStack 可保留以便回滚。
+
+两台网关统一监听 CN470 信道 80–87，即 486.3–487.7 MHz。两个网关可以接收同一个节点，ChirpStack 在主节点汇集接收信息、去重并选择下行网关。节点按各自的配置上报，网页的 3 秒刷新不会额外触发射频发送。
+
+监控以 DevEUI 识别设备。原 COM3 节点 `60C5A8FFFE760008` 保留，COM47 为 `02F3421A2BE96F46`，后接入的 COM3 新板为 `026A9D827CE06B32`。串口名称仅用于页面标记，不影响设备身份或路由。
+
+在「设备管理」可预先登记 DevEUI、名称和备注。设备仍在 ChirpStack 的监控应用中配置入网参数。首次收到可解码的上行时，监控按 DevEUI 关联已有设备，未登记设备会以「未命名」显示。Excel 导入使用导出文件的三列文本表头 `DevEUI`、`设备名称`、`备注`，同一 DevEUI 更新名称和备注，历史数据继续关联原设备。
+
+「地图轨迹」在服务端配置 `AMAP_WEB_KEY` 和 `AMAP_SECURITY_CODE` 后使用高德 JS API 2.0，可切换街道地图和卫星影像。主节点从仅 root 可读的 `/etc/default/lorawan-monitor-amap` 加载这两项配置。安全密钥仅由服务端转发高德地图初始化请求时使用。历史 GPS 坐标在展示时转换为高德坐标；高德初始化失败或缺少配置时，页面使用备用底图。
+
+## 构建与运行
+
+需要 Node.js 22、Java 17 或更新版本，以及 Maven 3.9。先构建前端，再打包后端。
+
+```shell
+cd monitor/frontend
+npm ci
+npm run build
+cd ../backend
+mvn package
+```
+
+本地联合调试可用 `npm run dev` 配合端口 8095 上的 Spring Boot。生产部署使用 `backend/target/sensor-monitor-1.0.0.jar`。将它安装到主节点的 `/opt/lorawan-monitor/monitor.jar`，把适配系统架构的 Java 17 安装或链接到 `/opt/lorawan-monitor/java`，创建同名系统用户，再安装 `deploy/lorawan-monitor.service` 至 `/etc/systemd/system/` 并执行 `sudo systemctl enable --now lorawan-monitor`。
+
+页面用局域网地址 `http://192.168.30.203:8095/` 访问。每台已登记节点均可上报原厂端口 8、定制固件端口 2–6 或新版合并的端口 5。监控按端口和字段标记识别报文，并保存原始端口号。历史查询仅在电池、加速度、环境、气体电阻四帧的顺序、连续帧号和相邻时间间隔都匹配时，把旧记录展示为一行。缺帧时保留各自的原始行。实时页在原厂和定制报文切换时只汇集当前格式的数据，历史仍保留两种格式的读数。
+
+板载与外接温湿度分别显示，收到 HDC1080 无效码时保留空值并显示「外接传感器无效」。实时历史视图读取每台传感器最新 48 帧，地图历史视图按设备和时间范围查询。
+
+可通过 `/etc/default/lorawan-monitor` 覆盖 `MONITOR_PORT`、`MQTT_URL` 和 `CHIRPSTACK_APPLICATION`。页面目前设计为可信局域网内直接访问。
+
+## 地图和历史
+
+选择「地图轨迹」后，勾选一个或多个设备，用时间窗口和两端可拖动的滑块过滤历史。单次最多选择七天，每个节点返回最新 10,000 条。轨迹以方向箭头标记有效定位点并标出起终点。高德可切换街道图和卫星影像。环境读数在没有 GPS 时仍显示，手机模式可横向滑动完整数据表。
+
+实时卡片显示数据库最近一次有效定位的纬度、经度、海拔及时间。有 GPS 定位时间时优先显示它，否则显示定位报文接收时间。COM47 合并固件在端口 5 发送有效定位，历史旧版端口 2 仍可查询。监控将这两种定制报文在中国区域输出的 GCJ-02 坐标近似转换为 WGS84，再按底图要求转换显示。原厂端口 8 仍按其报文字段解析。
+
+网关名称和位置从 ChirpStack v3 登记信息每分钟刷新。启用方式是在 `chirpstack_as` 执行 [只读视图配置](deploy/chirpstack-gateway-directory.sql)，再为监控配置 `MONITOR_CHIRPSTACK_DATABASE_URL`。两台树莓派的 `/etc/lorawan-gateway-location` 持久保存 WGS84 坐标，格式为 `纬度,经度`。主节点的 systemd 服务读取该文件作为位置回退配置。同址网关默认显示数量，点击展开各自图钉，再点击图钉查看名称、坐标和 Gateway EUI。
+
+## PostgreSQL 与数据老化
+
+主节点沿用本机 PostgreSQL 服务，监控使用独立数据库和角色 `lorawan_monitor`。时序读数按设备和记录时间建索引，支持区间查询和按时间清理。ChirpStack 继续使用各自的数据库。
+
+生产服务从 `/etc/default/lorawan-monitor` 读取 `MONITOR_DATABASE_URL`、`MONITOR_DATABASE_USER` 和 `MONITOR_DATABASE_PASSWORD`。本地开发未设置连接信息时使用 H2。部署目录的 `migrate-postgresql.sh` 接受新版 JAR 和 `schema.sql` 两个参数，备份旧 H2，迁移已有读数并启动服务。切换失败时恢复旧包和配置。H2 备份保存在 `/var/lib/lorawan-monitor/monitor.pre-postgresql.mv.db`。
+
+默认保留 **30 天**。应用每分钟按 UTC 记录时间清理一批最多 2,000 条过期记录。修改 `MONITOR_RETENTION_DAYS` 并重启服务可调整保留期，最小为一天。清理影响生产表，独立备份按其自身生命周期管理。
+
+## 配置验证与回滚
+
+在主节点查看两个网关的 Last seen，再看任一端口 8 上报的网关列表。如果同一帧被两个网关接收，列表会显示两条网关记录和各自 RSSI。
+
+主节点监控日志使用 `sudo journalctl -u lorawan-monitor -f`。副节点 Bridge 配置为 `/etc/chirpstack-gateway-bridge/chirpstack-gateway-bridge.toml`，切换前的副本在同目录的 `chirpstack-gateway-bridge.toml.pre-shared-network`。需要回到双独立网络时，将副节点 Bridge 的 MQTT 地址恢复到原来的本机地址，重启该 Bridge，并让原副节点所属终端重新入网。终端的 AppKey 可保留。

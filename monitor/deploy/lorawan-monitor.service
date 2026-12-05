@@ -1,0 +1,22 @@
+[Unit]
+Description=LoRaWAN sensor monitor
+After=network.target mosquitto.service
+Wants=mosquitto.service
+
+[Service]
+User=lorawan-monitor
+Group=lorawan-monitor
+WorkingDirectory=/opt/lorawan-monitor
+StateDirectory=lorawan-monitor
+Environment=MONITOR_DATA=/var/lib/lorawan-monitor
+Environment=MQTT_URL=tcp://127.0.0.1:1883
+Environment=CHIRPSTACK_APPLICATION=2
+EnvironmentFile=-/etc/default/lorawan-monitor
+ExecStart=/opt/lorawan-monitor/java/bin/java -Xms32m -Xmx192m -jar /opt/lorawan-monitor/monitor.jar
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

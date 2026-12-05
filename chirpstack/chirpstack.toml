@@ -1,0 +1,28 @@
+[logging]
+level = "info"
+
+[postgresql]
+dsn = "postgres://chirpstack:chirpstack@$POSTGRESQL_HOST/chirpstack?sslmode=disable"
+max_open_connections = 10
+min_idle_connections = 0
+
+[redis]
+servers = ["redis://$REDIS_HOST/"]
+tls_enabled = false
+cluster = false
+
+[network]
+net_id = "000000"
+enabled_regions = ["cn470_0"]
+
+[api]
+bind = "0.0.0.0:8080"
+# 部署前替换：openssl rand -base64 32
+secret = "REPLACE_WITH_OPENSSL_RAND_BASE64_32"
+
+[integration]
+enabled = ["mqtt"]
+
+[integration.mqtt]
+server = "tcp://$MQTT_BROKER_HOST:1883/"
+json = true
