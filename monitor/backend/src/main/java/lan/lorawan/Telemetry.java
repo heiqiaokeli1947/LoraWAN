@@ -43,18 +43,20 @@ public class Telemetry {
     private final MqttClient mqtt;
     private final String topic;
     private final GatewayDirectory gatewayDirectory;
+    private final Operations operations;
     private volatile boolean subscribed;
 
     public Telemetry(JdbcTemplate database, Devices devices, ObjectMapper json,
                      @Value("${monitor.broker}") String broker,
                      @Value("${monitor.application}") String application,
-                     GatewayDirectory gatewayDirectory) throws Exception {
+                     GatewayDirectory gatewayDirectory, Operations operations) throws Exception {
         this.database = database;
         this.devices = devices;
         this.json = json;
         mqtt = new MqttClient(broker, "sensor-monitor-" + UUID.randomUUID(), new MemoryPersistence());
         topic = "application/" + application + "/device/+/event/up";
         this.gatewayDirectory = gatewayDirectory;
+        this.operations = operations;
     }
 
     @Scheduled(fixedDelay = 5000)
@@ -69,6 +71,7 @@ public class Telemetry {
                 mqtt.connect(options);
             }
             mqtt.subscribe(topic, 1, (name, message) -> ingest(name, message.getPayload()));
+            mqtt.subscribe(Operations.HOST_TOPIC, 1, (name, message) -> operations.host(name, message.getPayload()));
             subscribed = true;
         } catch (Exception error) {
             LOG.warn("MQTT connection or subscription unavailable: {}", error.getMessage());
@@ -96,11 +99,14 @@ public class Telemetry {
                 gateways.add(new Gateway(rx.path("gatewayID").asText(),
                         number(rx.path("rssi")), number(rx.path("loRaSNR"))));
             }
+            var received = OffsetDateTime.now(ZoneOffset.UTC);
             database.update("""
                     INSERT INTO readings(event_key, device, recorded_at, frame, metrics, gateways, gps_fix, fport)
                     VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                    """, key, eui, OffsetDateTime.now(ZoneOffset.UTC), frame,
+                    """, key, eui, received, frame,
                     json.writeValueAsString(metrics), json.writeValueAsString(gateways), metrics.containsKey("latitude"), port);
+            gateways.forEach(gateway -> operations.radio(eui, received.toInstant(),
+                    new Gateway(decodeGatewayId(gateway.id()), gateway.rssi(), gateway.snr())));
         } catch (DuplicateKeyException ignored) {
             // MQTT redelivery of an already persisted uplink.
         } catch (Exception error) {
@@ -233,16 +239,20 @@ public class Telemetry {
     private List<Gateway> decodeGatewayIds(JsonNode values) {
         var gateways = new ArrayList<Gateway>();
         for (JsonNode gateway : values) {
-            String id = gateway.path("id").asText();
-            try {
-                byte[] decoded = Base64.getDecoder().decode(id);
-                if (decoded.length == 8) id = HexFormat.of().formatHex(decoded);
-            } catch (IllegalArgumentException ignored) {
-                // Retain IDs already expressed as hex or supplied in another format.
-            }
+            String id = decodeGatewayId(gateway.path("id").asText());
             gateways.add(new Gateway(id, number(gateway.path("rssi")), number(gateway.path("snr"))));
         }
         return gateways;
+    }
+
+    private static String decodeGatewayId(String id) {
+        try {
+            byte[] decoded = Base64.getDecoder().decode(id);
+            if (decoded.length == 8) return HexFormat.of().formatHex(decoded);
+        } catch (IllegalArgumentException ignored) {
+            // Retain IDs already expressed as hex or supplied in another format.
+        }
+        return id;
     }
 
     @PreDestroy

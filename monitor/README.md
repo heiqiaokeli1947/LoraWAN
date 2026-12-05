@@ -32,6 +32,14 @@ mvn package
 
 页面用局域网地址 `http://192.168.30.203:8095/` 访问。每台已登记节点均可上报原厂端口 8、定制固件端口 2–6 或新版合并的端口 5。监控按端口和字段标记识别报文，并保存原始端口号。历史查询仅在电池、加速度、环境、气体电阻四帧的顺序、连续帧号和相邻时间间隔都匹配时，把旧记录展示为一行。缺帧时保留各自的原始行。实时页在原厂和定制报文切换时只汇集当前格式的数据，历史仍保留两种格式的读数。
 
+### 运维监控
+
+「运维监控」每 10 秒刷新。后端每 30 秒统计 PostgreSQL 数据库及传感器表（含索引）大小、数据库所在文件系统空间，以及总记录数和滚动 1 小时、24 小时的记录数。计数按传感器原始入库记录计算。通过 `MONITOR_STORAGE_PATH` 指定数据库所在文件系统的路径，当前主节点使用 `/var/lib/postgresql`。
+
+在每台网关将 `deploy/gateway-health.py` 安装至 `/opt/lorawan-gateway-health/`，将同目录下的 `lorawan-gateway-health.service` 和 `lorawan-gateway-health.timer` 安装至 `/etc/systemd/system/`。在 `/etc/default/lorawan-gateway-health` 设置 `GATEWAY_HEALTH_EUI` 和 `GATEWAY_HEALTH_BROKER`。当前主节点用 `127.0.0.1`，从网关用 `192.168.30.203`。执行 `sudo systemctl daemon-reload` 后启用并启动 `lorawan-gateway-health.timer`。采集器使用 Python 3、`ip`、`mosquitto_pub` 和 Wi-Fi 接口上的 `wpa_cli`，复用现有局域网 MQTT Broker。
+
+网关卡片显示 CPU、内存、根分区、默认路由接口的实时收发速率和 Wi-Fi 接入点信息。超过 90 秒未收到主机样本会提示采集超时。最近 LoRa 上行 RSSI/SNR 来自每台网关接收到的传感器报文，独立于 Wi-Fi 信号。
+
 板载与外接温湿度分别显示，收到 HDC1080 无效码时保留空值并显示「外接传感器无效」。实时历史视图读取每台传感器最新 48 帧，地图历史视图按设备和时间范围查询。
 
 可通过 `/etc/default/lorawan-monitor` 覆盖 `MONITOR_PORT`、`MQTT_URL` 和 `CHIRPSTACK_APPLICATION`。页面目前设计为可信局域网内直接访问。

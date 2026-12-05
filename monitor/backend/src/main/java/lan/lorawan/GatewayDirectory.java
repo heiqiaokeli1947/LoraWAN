@@ -29,7 +29,8 @@ class GatewayDirectory {
         this.user = user;
         this.password = password;
         configured = List.of(configured("dca632fffe1ab580", "树莓派 4 · .203", location203),
-                configured("b827ebfffe36d2db", "树莓派 3 · .153", location153));
+                configured("b827ebfffe36d2db", "树莓派 3 · .153", location153),
+                configured("b827ebfffe821a70", "树莓派 3 · .146", ""));
         locations = configured;
     }
 

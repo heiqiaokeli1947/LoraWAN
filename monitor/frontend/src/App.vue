@@ -3,6 +3,7 @@ import { computed, defineAsyncComponent, onMounted, onUnmounted, ref } from 'vue
 
 const HistoryMap = defineAsyncComponent(() => import('./HistoryMap.vue'))
 const DeviceManagement = defineAsyncComponent(() => import('./DeviceManagement.vue'))
+const Operations = defineAsyncComponent(() => import('./Operations.vue'))
 const view = ref('live')
 const dashboard = ref(null)
 const error = ref(false)
@@ -83,9 +84,11 @@ onUnmounted(() => { running = false; clearTimeout(timer); controller?.abort() })
       <button :aria-pressed="view === 'live'" @click="view = 'live'">实时监控</button>
       <button :aria-pressed="view === 'map'" @click="view = 'map'">地图轨迹</button>
       <button :aria-pressed="view === 'devices'" @click="view = 'devices'">设备管理</button>
+      <button :aria-pressed="view === 'operations'" @click="view = 'operations'">运维监控</button>
     </nav>
     <HistoryMap v-if="view === 'map' && dashboard" :sensors="dashboard.sensors" :gateway-names="dashboard.gateways" />
     <DeviceManagement v-if="view === 'devices'" />
+    <Operations v-if="view === 'operations'" />
     <section v-if="dashboard && view === 'live'" class="sensors" aria-label="传感器实时数据">
       <article v-for="sensor in dashboard.sensors" :key="sensor.device.id" class="node">
         <header class="node-head">

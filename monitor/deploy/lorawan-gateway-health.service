@@ -1,0 +1,12 @@
+[Unit]
+Description=Publish LoRaWAN gateway health
+After=network.target
+
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/default/lorawan-gateway-health
+ExecStart=/usr/bin/python3 /opt/lorawan-gateway-health/gateway-health.py
+NoNewPrivileges=true
+ProtectSystem=full
+ProtectHome=true
+TimeoutStartSec=25
