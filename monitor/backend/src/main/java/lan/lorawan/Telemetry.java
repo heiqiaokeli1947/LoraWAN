@@ -174,6 +174,11 @@ public class Telemetry {
         return new Dashboard(mqtt.isConnected() && subscribed, sensors, gatewayDirectory.names());
     }
 
+    @GetMapping("/api/connection")
+    public Map<String, Boolean> connection() {
+        return Map.of("mqttConnected", connected());
+    }
+
     boolean connected() {
         return mqtt.isConnected() && subscribed;
     }
@@ -334,7 +339,7 @@ public class Telemetry {
         }
     }
 
-    private List<Gateway> decodeGatewayIds(JsonNode values) {
+    static List<Gateway> decodeGatewayIds(JsonNode values) {
         var gateways = new ArrayList<Gateway>();
         for (JsonNode gateway : values) {
             String id = decodeGatewayId(gateway.path("id").asText());

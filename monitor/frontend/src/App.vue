@@ -3,10 +3,12 @@ import { computed, defineAsyncComponent, onMounted, onUnmounted, ref } from 'vue
 
 const HistoryMap = defineAsyncComponent(() => import('./HistoryMap.vue'))
 const DeviceManagement = defineAsyncComponent(() => import('./DeviceManagement.vue'))
+const NodeData = defineAsyncComponent(() => import('./NodeData.vue'))
 const Operations = defineAsyncComponent(() => import('./Operations.vue'))
 const LightDaily = defineAsyncComponent(() => import('./LightDaily.vue'))
 const view = ref('live')
 const dashboard = ref(null)
+const connection = ref(null)
 const error = ref(false)
 const selected = ref('')
 const mapDevice = ref('')
@@ -57,10 +59,16 @@ async function refresh() {
   controller = new AbortController()
   const timeout = setTimeout(() => controller.abort(), 5000)
   try {
-    const response = await fetch('/api/dashboard', { cache: 'no-store', signal: controller.signal })
+    const historyOnly = view.value === 'nodeData' && dashboard.value
+    const response = await fetch(historyOnly ? '/api/connection' : '/api/dashboard',
+      { cache: 'no-store', signal: controller.signal })
     if (!response.ok) throw new Error('Dashboard API unavailable')
-    dashboard.value = await response.json()
-    if (!active.value) selected.value = dashboard.value.sensors[0]?.device.id || ''
+    const data = await response.json()
+    connection.value = data.mqttConnected
+    if (!historyOnly) {
+      dashboard.value = data
+      if (!active.value) selected.value = data.sensors[0]?.device.id || ''
+    }
     error.value = false
   } catch {
     error.value = true
@@ -77,8 +85,8 @@ onUnmounted(() => { running = false; clearTimeout(timer); controller?.abort() })
   <header class="top">
     <div class="top-content">
       <h1 class="brand"><span class="brand-mark" aria-hidden="true">◉</span> LoRaWAN 监控</h1>
-      <span class="broker" role="status"><i :class="{ healthy: !error && dashboard?.mqttConnected }"></i>
-        {{ error ? '连接中断' : !dashboard ? '正在连接' : dashboard.mqttConnected ? '数据源已连接' : '等待 MQTT' }}
+      <span class="broker" role="status"><i :class="{ healthy: !error && connection }"></i>
+        {{ error ? '连接中断' : connection === null ? '正在连接' : connection ? '数据源已连接' : '等待 MQTT' }}
       </span>
     </div>
   </header>
@@ -88,6 +96,7 @@ onUnmounted(() => { running = false; clearTimeout(timer); controller?.abort() })
         <button :aria-pressed="view === 'live'" @click="view = 'live'">实时监控</button>
         <button :aria-pressed="view === 'map'" @click="openMap()">地图轨迹</button>
         <button :aria-pressed="view === 'devices'" @click="view = 'devices'">设备管理</button>
+        <button :aria-pressed="view === 'nodeData'" @click="view = 'nodeData'">节点数据</button>
         <button :aria-pressed="view === 'operations'" @click="view = 'operations'">运维监控</button>
       </nav>
       <div class="layout-picker" aria-label="显示模式">
@@ -99,6 +108,7 @@ onUnmounted(() => { running = false; clearTimeout(timer); controller?.abort() })
     <HistoryMap v-if="view === 'map' && dashboard" :sensors="dashboard.sensors"
       :gateway-names="dashboard.gateways" :initial-device-id="mapDevice" />
     <DeviceManagement v-if="view === 'devices'" />
+    <NodeData v-if="view === 'nodeData'" :gateway-names="dashboard?.gateways" />
     <Operations v-if="view === 'operations'" />
     <section v-if="dashboard && view === 'live'" class="sensor-panel" aria-label="传感器实时数据">
       <label v-if="dashboard.sensors.length > 1" class="sensor-switcher">
