@@ -26,6 +26,10 @@ Maintainer: Miguel Luis and Gregory Cristian
 #include "app.h"
 #include "rw_lora.h"
 #include "rw_sys.h"
+#ifdef RAK5205_HDC1080
+#include "node_runtime.h"
+#include "sample_queue.h"
+#endif
 
 lora_config_t g_lora_config;
 
@@ -38,6 +42,10 @@ extern char cli_buffer[];
 int main( void )
 {
     uart_config_t uart_config;
+#ifdef RAK5205_HDC1080
+    bool power_on = __HAL_RCC_GET_FLAG(RCC_FLAG_PORRST);
+    __HAL_RCC_CLEAR_RESET_FLAGS();
+#endif
 	
  		BoardInitMcu( );  
 	
@@ -60,6 +68,10 @@ int main( void )
 
 #ifdef TRACKERBOARD
 		BoardInitPeriph();
+#ifdef RAK5205_HDC1080
+		NodeRuntimeInit(power_on);
+		SampleQueueInit();
+#endif
 
 		TimerInit(&atWaitTimer, atWaitTimerEvent);
 		TimerSetValue(&atWaitTimer, 1000 * 30);

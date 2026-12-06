@@ -30,6 +30,9 @@ def main():
             sources.append(path)
     if not args.baseline:
         sources.append(source_root / "src/application/RAK811/hdc1080.c")
+        sources.append(source_root / "src/application/RAK811/bh1750.c")
+        sources.append(source_root / "src/application/RAK811/node_runtime.c")
+        sources.append(source_root / "src/application/RAK811/sample_queue.c")
     includes = [str((project.parent / item.replace("\\", "/")).resolve())
                 for item in compiler.findtext("IncludePath").split(";") if item]
     cpu = ["-mcpu=cortex-m3", "-mthumb"]

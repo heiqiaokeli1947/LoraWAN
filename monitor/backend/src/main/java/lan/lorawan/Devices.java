@@ -26,11 +26,13 @@ public class Devices {
     private static final int MAX_FILE_SIZE = 1024 * 1024;
     private final JdbcTemplate database;
     private final TransactionTemplate transaction;
+    private final com.fasterxml.jackson.databind.ObjectMapper json;
     private final Object changes = new Object();
 
-    public Devices(JdbcTemplate database, TransactionTemplate transaction) {
+    public Devices(JdbcTemplate database, TransactionTemplate transaction, com.fasterxml.jackson.databind.ObjectMapper json) {
         this.database = database;
         this.transaction = transaction;
+        this.json = json;
     }
 
     List<Telemetry.Device> list() {
@@ -43,10 +45,22 @@ public class Devices {
         return database.query("""
                 SELECT d.dev_eui, d.name, d.port,
                     (SELECT r.recorded_at FROM readings r WHERE r.device = d.dev_eui
-                     ORDER BY r.recorded_at DESC LIMIT 1) AS last_seen
+                     ORDER BY r.recorded_at DESC LIMIT 1) AS last_seen,
+                    (SELECT r.metrics FROM readings r WHERE r.device = d.dev_eui AND r.fport IN (5,22)
+                     ORDER BY COALESCE(r.sampled_at, r.recorded_at) DESC, r.id DESC LIMIT 1) AS environment_metrics
                 FROM devices d ORDER BY d.name, d.dev_eui
                 """, (row, index) -> new DeviceStatus(row.getString(1), row.getString(2),
-                row.getString(3), row.getObject(4, OffsetDateTime.class)));
+                row.getString(3), row.getObject(4, OffsetDateTime.class), deviceType(row.getString(5))));
+    }
+
+    private Integer deviceType(String metrics) {
+        if (metrics == null) return null;
+        try {
+            var type = json.readTree(metrics).path("deviceType");
+            return type.isIntegralNumber() ? type.asInt() : null;
+        } catch (IOException ignored) {
+            return null;
+        }
     }
 
     boolean exists(String id) {
@@ -171,7 +185,7 @@ public class Devices {
     }
 
     record DeviceForm(String id, String name, String port) {}
-    record DeviceStatus(String id, String name, String port, OffsetDateTime lastSeen) {}
+    record DeviceStatus(String id, String name, String port, OffsetDateTime lastSeen, Integer deviceType) {}
     record ImportResult(int count) {}
     record ErrorMessage(String message) {}
 }

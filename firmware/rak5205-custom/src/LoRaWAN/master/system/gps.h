@@ -91,6 +91,8 @@ bool GpsGetPpsDetectedState( void );
  * \retval hasFix
  */
 bool GpsHasFix( void );
+bool GpsFixIsFresh(uint32_t milliseconds);
+void GpsGetMotionDetails(uint16_t *speed, uint16_t *course, uint32_t *utc);
 
 /*!
  * \brief Converts the latest Position (latitude and longitude) into a binary

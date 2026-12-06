@@ -16,6 +16,10 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.nio.ByteBuffer;
+import java.time.Instant;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentSkipListSet;
 import org.eclipse.paho.client.mqttv3.MqttClient;
 import org.eclipse.paho.client.mqttv3.MqttConnectOptions;
 import org.eclipse.paho.client.mqttv3.persist.MemoryPersistence;
@@ -44,12 +48,17 @@ public class Telemetry {
     private final String topic;
     private final GatewayDirectory gatewayDirectory;
     private final Operations operations;
+    private final RemoteNodeConfig remoteConfig;
+    private final String application;
+    private final ConcurrentHashMap<String, ConcurrentSkipListSet<Long>> sampleAcks = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, Instant> lastClock = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, ClockReference> clockReferences = new ConcurrentHashMap<>();
     private volatile boolean subscribed;
 
     public Telemetry(JdbcTemplate database, Devices devices, ObjectMapper json,
                      @Value("${monitor.broker}") String broker,
                      @Value("${monitor.application}") String application,
-                     GatewayDirectory gatewayDirectory, Operations operations) throws Exception {
+                     GatewayDirectory gatewayDirectory, Operations operations, RemoteNodeConfig remoteConfig) throws Exception {
         this.database = database;
         this.devices = devices;
         this.json = json;
@@ -57,6 +66,9 @@ public class Telemetry {
         topic = "application/" + application + "/device/+/event/up";
         this.gatewayDirectory = gatewayDirectory;
         this.operations = operations;
+        this.remoteConfig = remoteConfig;
+        this.application = application;
+        mqtt.setTimeToWait(5000);
     }
 
     @Scheduled(fixedDelay = 5000)
@@ -84,31 +96,49 @@ public class Telemetry {
             if (!Devices.validId(eui)) return;
             JsonNode event = json.readTree(payload);
             int port = event.path("fPort").asInt(-1);
-            if (!Rak5205.supportsPort(port) || !event.path("fCnt").canConvertToInt()) return;
+            if (port == RemoteNodeConfig.PORT) {
+                remoteConfig.receive(eui, Base64.getDecoder().decode(event.path("data").asText()));
+                return;
+            }
+            if ((port != 22 && !Rak5205.supportsPort(port)) || !event.path("fCnt").canConvertToInt()) return;
             String data = event.path("data").asText();
             byte[] bytes = Base64.getDecoder().decode(data);
-            var metrics = Rak5205.decode(port, bytes);
+            var sample = port == 22 ? Rak5205.decodeSample(bytes) : null;
+            var metrics = sample == null ? Rak5205.decode(port, bytes) : sample.metrics();
             if (metrics.isEmpty()) return;
             devices.discover(eui);
             int frame = event.path("fCnt").asInt();
             String address = event.path("devAddr").asText("");
             String digest = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes));
-            String key = eui + ":" + address + ":" + frame + ":" + digest;
+            String key = sample == null ? eui + ":" + address + ":" + frame + ":" + digest
+                    : eui + ":sample:" + sample.sequence();
             var gateways = new ArrayList<Gateway>();
             for (JsonNode rx : event.path("rxInfo")) {
                 gateways.add(new Gateway(rx.path("gatewayID").asText(),
                         number(rx.path("rssi")), number(rx.path("loRaSNR"))));
             }
             var received = OffsetDateTime.now(ZoneOffset.UTC);
-            database.update("""
-                    INSERT INTO readings(event_key, device, recorded_at, frame, metrics, gateways, gps_fix, fport)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                    """, key, eui, received, frame,
-                    json.writeValueAsString(metrics), json.writeValueAsString(gateways), metrics.containsKey("latitude"), port);
+            var reportedTime = sample == null ? metrics.get("gpsTime") : sample.time();
+            OffsetDateTime sampled = reportedTime != null && reportedTime.longValue() >= 1704067200L
+                    && reportedTime.longValue() <= received.toEpochSecond() + 60
+                    ? Instant.ofEpochSecond(reportedTime.longValue()).atOffset(ZoneOffset.UTC) : null;
+            try {
+                database.update("""
+                        INSERT INTO readings(event_key, device, recorded_at, frame, metrics, gateways, gps_fix, fport, sampled_at, sample_seq)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """, key, eui, received, frame, json.writeValueAsString(metrics), json.writeValueAsString(gateways),
+                        metrics.containsKey("latitude"), port, sampled, sample == null ? null : sample.sequence());
+            } catch (DuplicateKeyException ignored) {
+                if (sample != null && sampled != null) {
+                    database.update("UPDATE readings SET sampled_at = ? WHERE event_key = ? AND sampled_at IS NULL", sampled, key);
+                }
+            }
+            if (sample != null) {
+                if (sample.live()) clockReferences.put(eui, new ClockReference(sample.sequence(), received.toEpochSecond(), sample.time() == 0));
+                sampleAcks.computeIfAbsent(eui, ignored -> new ConcurrentSkipListSet<>()).add(sample.sequence());
+            }
             gateways.forEach(gateway -> operations.radio(eui, received.toInstant(),
                     new Gateway(decodeGatewayId(gateway.id()), gateway.rssi(), gateway.snr())));
-        } catch (DuplicateKeyException ignored) {
-            // MQTT redelivery of an already persisted uplink.
         } catch (Exception error) {
             LOG.warn("Could not store a sensor uplink: {}", error.toString());
         }
@@ -122,8 +152,9 @@ public class Telemetry {
     public Dashboard dashboard() {
         var sensors = devices.list().stream().map(device -> {
             var readings = database.query("""
-                SELECT recorded_at, frame, metrics, gateways, fport FROM readings
-                WHERE device = ? ORDER BY id DESC LIMIT 48
+                SELECT COALESCE(sampled_at, recorded_at), frame, metrics, gateways, fport FROM readings
+                WHERE device = ? AND (fport IS NULL OR fport <> 2)
+                ORDER BY COALESCE(sampled_at, recorded_at) DESC, id DESC LIMIT 48
                 """, this::reading, device.id());
             Map<String, Metric> latest = new LinkedHashMap<>();
             String firmware = readings.isEmpty() ? "unknown" : firmwareOf(readings.get(0));
@@ -134,13 +165,80 @@ public class Telemetry {
             }
             var positions = database.query("""
                 SELECT recorded_at, metrics FROM readings
-                WHERE device = ? AND gps_fix = TRUE ORDER BY id DESC LIMIT 1
+                WHERE device = ? AND gps_fix = TRUE ORDER BY COALESCE(sampled_at, recorded_at) DESC, id DESC LIMIT 1
                 """, (row, index) -> new Position(row.getObject(1, OffsetDateTime.class),
                     parse(row.getString(2))), device.id());
             return new Sensor(device, groupLegacy(readings), latest,
                     positions.stream().findFirst().orElse(null), firmware);
         }).toList();
         return new Dashboard(mqtt.isConnected() && subscribed, sensors, gatewayDirectory.names());
+    }
+
+    boolean connected() {
+        return mqtt.isConnected() && subscribed;
+    }
+
+    void sendConfig(String device, byte[] payload) throws Exception {
+        sendDownlink(device, RemoteNodeConfig.PORT, payload);
+    }
+
+    private void sendDownlink(String device, int port, byte[] payload) throws Exception {
+        var command = json.createObjectNode();
+        command.put("devEUI", device);
+        command.put("fPort", port);
+        command.put("confirmed", false);
+        command.put("data", Base64.getEncoder().encodeToString(payload));
+        mqtt.publish("application/" + application + "/device/" + device + "/command/down",
+                json.writeValueAsBytes(command), 1, false);
+    }
+
+    @Scheduled(fixedDelay = 10_000)
+    void sendSampleControl() {
+        if (!connected()) return;
+        var now = Instant.now();
+        sampleAcks.forEach((device, queue) -> {
+            try {
+                var batch = queue.stream().limit(8).toList();
+                if (batch.isEmpty()) return;
+                var previous = lastClock.get(device);
+                var reference = clockReferences.get(device);
+                long clockInterval = reference != null && reference.unset() ? 120 : 86400;
+                if (reference != null && queue.contains(reference.sequence()) && now.getEpochSecond() - reference.received() < 60
+                        && (previous == null || previous.plusSeconds(clockInterval).isBefore(now)) && systemClockSynchronized()) {
+                    sendDownlink(device, 21, ByteBuffer.allocate(10).put((byte) 1).put((byte) 0)
+                            .putInt((int) reference.received()).putInt((int) reference.sequence()).array());
+                    lastClock.put(device, now);
+                }
+                var ack = ByteBuffer.allocate(2 + 4 * batch.size()).put((byte) 1).put((byte) 1);
+                batch.forEach(sequence -> ack.putInt(sequence.intValue()));
+                sendDownlink(device, 21, ack.array());
+                queue.removeAll(batch);
+            } catch (Exception error) {
+                LOG.warn("Could not send sample control to {}", device);
+            }
+        });
+    }
+
+    private record ClockReference(long sequence, long received, boolean unset) {}
+
+    private static boolean systemClockSynchronized() {
+        try {
+            var check = new ProcessBuilder("timedatectl", "show", "-p", "NTPSynchronized", "--value")
+                    .redirectError(ProcessBuilder.Redirect.DISCARD).start();
+            if (!check.waitFor(1, java.util.concurrent.TimeUnit.SECONDS)) {
+                check.destroyForcibly();
+                return false;
+            }
+            try (var output = check.getInputStream()) {
+                return check.exitValue() == 0 && "yes".equals(new String(output.readAllBytes(),
+                        java.nio.charset.StandardCharsets.US_ASCII).strip());
+            }
+        } catch (InterruptedException error) {
+            Thread.currentThread().interrupt();
+            return false;
+        } catch (java.io.IOException error) {
+            return false;
+        }
     }
 
     @GetMapping("/api/map/gateways")
@@ -159,9 +257,9 @@ public class Telemetry {
         }
         int limit = 10_000;
         var rows = database.query("""
-                SELECT recorded_at, frame, metrics, gateways, fport FROM readings
-                WHERE device = ? AND recorded_at >= ? AND recorded_at <= ?
-                ORDER BY recorded_at DESC, id DESC LIMIT ?
+                SELECT COALESCE(sampled_at, recorded_at), frame, metrics, gateways, fport FROM readings
+                WHERE device = ? AND COALESCE(sampled_at, recorded_at) >= ? AND COALESCE(sampled_at, recorded_at) <= ?
+                ORDER BY COALESCE(sampled_at, recorded_at) DESC, id DESC LIMIT ?
                 """, this::reading,
                 device, from, to, limit + 1);
         return new History(groupLegacy(rows.subList(0, Math.min(rows.size(), limit))),

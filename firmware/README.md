@@ -47,3 +47,16 @@ python firmware/build_rak5205.py --toolchain <ARM工具链bin目录> --output fi
 进入 STM32 ROM 引导后，可用 `python firmware/backup_rak5205.py COM47` 识别芯片。直接备份时，在刚进入引导模式后运行 `python firmware/backup_rak5205.py COM47 --output <项目外的私有备份目录>`。脚本每个区间读取两次，核对后才保存主 Flash 和数据 EEPROM，不执行擦除或写入。备份可能包含设备密钥，应当按密钥文件保存。
 
 已验证 GNU 构建、ELF 目标、向量表和 Flash 位置约束。COM47 已通过原厂 Flash 与 EEPROM 双读备份、镜像写入及回读，以及重启后的 I²C、CN470 OTAA 和端口 5 上行测试。首刷时使用的是**旧版启动配置窗口**，通过 `at+dev_eui=…`、`at+app_eui=…`、`at+app_key=…`、`at+join_mode=otaa` 和 `at+run=1` 配置入网。
+
+## 果园试验版验收
+
+构建产物为 `firmware/build/orchard/rak5205-lf.bin`。节点进入 STM32 ROM 后，先用 `backup_rak5205.py <串口> --output <项目外的新私有目录>` 备份**当前**主 Flash 和 EEPROM。用 `flash_rak5205.py <镜像> <备份目录> --port <串口>` 预检，首次安装果园版时另加 `--require-empty-orchard-eeprom`，确认后加 `--write` 烧录。脚本复核当前内容、镜像读回、未写页和 EEPROM。普通复位前撤掉 BOOT 短接。
+
+- 串口运行态使用 `at+get_config=app_interval`、`at+get_config=gps_stime`，分别用 `at+set_config=app_interval:60` 和 `at+set_config=gps_stime:30` 设置。运行计数可用 `at+get_config=runtime` 查询，用 `at+set_config=runtime_seconds:0` 和 `at+set_config=power_on_count:0` 独立重置。使用 `at+set_config=device_type:0x0001` 设置类型，用 `at+sensor?` 和 `at+sensor=READ` 查询最近采样或现场复测。
+- BH1750 用 3.3 V，接 J22 的 SCL、SDA、GND，支持地址 0x23 或 0x5C。先遮光再强光测试两个量程和饱和状态。拔掉传感器后其余环境数据仍应上报。
+- COM47 上报首帧新版环境数据后，在监控应用的设备管理中查询远程配置，修改周期和 GPS 超时，检查回执、实际间隔与重启后的回读值。先验证正常下行，再单独测试断网与重复指令。
+- OTAA 未收到入网确认或协议栈拒绝发起请求时持续重试。每轮失败后的基础等待依次为 15、30、60、120、240 秒，每轮增加最多约 20% 随机延迟。达到上限后以 270–300 秒间隔持续重试，入网成功后恢复初始等待。验收时让测试节点在无网关覆盖下持续尝试超过六轮，然后恢复覆盖，确认节点无须复位即可入网。
+- 静止时等待约 10 分钟，查看 FPort 2 的定位。移动时检查约 15 秒的定位间隔以及速度、航迹角、UTC。室内无有效定位时验证环境仍照常上报。
+- 在隔离条件下断开节点的 LoRaWAN 接入数个采样周期，重连前复位节点，再确认 EEPROM 保留未确认记录、恢复后补传和去重。主节点也收到射频时，单独断一台从网关的网络无法模拟节点丢包。
+
+果园试验版中 FPort 20 用于远程配置和回执，21 用于应用层校时和入库确认，22 用于 40 字节环境采样，2 用于独立 GPS，5 保留兼容环境上报。COM47 首次安装前的双读备份显示 EEPROM 的 0x800–0x9ff、0xf00–0xfff 已有内容，原样保留。0x400–0x5ff 为运行状态轮换区，0x600–0x7ff 和 0xa00–0xeff 为两个缓存区，共 28 个 64 字节槽。首次启用前须验证这些使用区为空，陌生数据会使相应存储功能保持关闭。EEPROM 队列面向短时缓存，长期高频写入须先评估耐久性。

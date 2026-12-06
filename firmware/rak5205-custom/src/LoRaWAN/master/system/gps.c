@@ -52,6 +52,11 @@ static int32_t LatitudeBinary = 0;
 static int32_t LongitudeBinary = 0;
 
 static int16_t Altitude = 0;
+static TimerTime_t fix_received;
+static uint16_t rmc_speed = UINT16_MAX;
+static uint16_t rmc_course = UINT16_MAX;
+static uint32_t rmc_utc;
+static char rmc_fix_time[6];
 
 static uint32_t PpsCnt = 0;
 
@@ -819,19 +824,82 @@ uint8_t GpsParseGpsData( int8_t *rxBuffer, int32_t rxBufferSize )
 
 static bool _f_flag = false;
 
+static int ParseNmeaPair(const char *input)
+{
+    if (input[0] < '0' || input[0] > '9' || input[1] < '0' || input[1] > '9') return -1;
+    return (input[0] - '0') * 10 + input[1] - '0';
+}
+
+static uint32_t ParseRmcUtc(void)
+{
+    int day = ParseNmeaPair(NmeaGpsData.NmeaDate);
+    int month = ParseNmeaPair(NmeaGpsData.NmeaDate + 2);
+    int year = ParseNmeaPair(NmeaGpsData.NmeaDate + 4);
+    int hour = ParseNmeaPair(NmeaGpsData.NmeaUtcTime);
+    int minute = ParseNmeaPair(NmeaGpsData.NmeaUtcTime + 2);
+    int second = ParseNmeaPair(NmeaGpsData.NmeaUtcTime + 4);
+    static const uint8_t month_days[] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+    if (year < 0 || month < 1 || month > 12 || day < 1
+        || hour < 0 || hour > 23 || minute < 0 || minute > 59 || second < 0 || second > 59) return 0;
+    int leap = year % 4 == 0;
+    if (day > month_days[month - 1] + (month == 2 && leap)) return 0;
+    uint32_t days = 10957;
+    for (int y = 0; y < year; ++y) days += 365 + (y % 4 == 0);
+    for (int m = 1; m < month; ++m) days += month_days[m - 1] + (m == 2 && leap);
+    return (days + day - 1) * 86400u + hour * 3600u + minute * 60u + second;
+}
+
+static double ParseRmcNumber(const char *field)
+{
+    char value[8];
+    unsigned size = 0;
+    while (size < sizeof(value) - 1 && field[size] && field[size] != ',') {
+        value[size] = field[size];
+        ++size;
+    }
+    value[size] = '\0';
+    char *end;
+    double number = strtod(value, &end);
+    return size && !*end && isfinite(number) && number >= 0 ? number : -1;
+}
+
+void GpsGetMotionDetails(uint16_t *speed, uint16_t *course, uint32_t *utc)
+{
+    bool matched = HasFix && rmc_fix_time[0]
+        && memcmp(rmc_fix_time, NmeaGpsData.NmeaUtcTime, sizeof(rmc_fix_time)) == 0
+        && GpsFixIsFresh(20000);
+    *speed = matched ? rmc_speed : UINT16_MAX;
+    *course = matched ? rmc_course : UINT16_MAX;
+    *utc = matched ? rmc_utc : 0;
+}
+
+bool GpsFixIsFresh(uint32_t milliseconds)
+{
+    return HasFix && (uint32_t)(TimerGetCurrentTime() - fix_received) <= milliseconds;
+}
+
 void GpsFormatGpsData( void )
 {
 
-    if( strncmp( ( const char* )NmeaGpsData.NmeaDataType, ( const char* )NmeaDataTypeGPGGA, 5 ) == 0 )
+    if (memcmp(NmeaGpsData.NmeaDataType + 2, "GGA", 3) == 0)
     {
         HasFix = ( NmeaGpsData.NmeaFixQuality[0] > 0x30 ) ? true : false;
     }
-    else if ( strncmp( ( const char* )NmeaGpsData.NmeaDataType, ( const char* )NmeaDataTypeGPRMC, 5 ) == 0 ||
-            strncmp((const char * )NmeaGpsData.NmeaDataType, (const char *)NmeaDataTypeGNRMC, 5) == 0
-    )
+    else if (memcmp(NmeaGpsData.NmeaDataType + 2, "RMC", 3) == 0)
     {
         HasFix = ( NmeaGpsData.NmeaDataStatus[0] == 0x41 ) ? true : false;
+        rmc_fix_time[0] = 0;
+        if (HasFix) {
+            double speed = ParseRmcNumber(NmeaGpsData.NmeaSpeed) * 185.2;
+            double course = ParseRmcNumber(NmeaGpsData.NmeaDetectionAngle) * 100;
+            rmc_speed = speed >= 0 && speed < 65534.5 ? (uint16_t)(speed + 0.5) : UINT16_MAX;
+            rmc_course = course >= 0 && course < 35999.5 && rmc_speed != UINT16_MAX && rmc_speed >= 50
+                ? (uint16_t)(course + 0.5) : UINT16_MAX;
+            rmc_utc = ParseRmcUtc();
+            memcpy(rmc_fix_time, NmeaGpsData.NmeaUtcTime, sizeof(rmc_fix_time));
+        }
     }
+    if (HasFix) fix_received = TimerGetCurrentTime();
     GpsConvertPositionFromStringToNumerical( );
     GpsConvertPositionIntoBinary( );
 #if 0
@@ -847,6 +915,7 @@ void GpsFormatGpsData( void )
 
 void GpsResetPosition( void )
 {
+    rmc_fix_time[0] = 0;
     Altitude = 0xFFFF;
     Latitude = 0;
     Longitude = 0;

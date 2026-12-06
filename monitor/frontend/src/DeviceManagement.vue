@@ -1,7 +1,10 @@
 <script setup>
-import { onMounted, ref } from 'vue'
+import { defineAsyncComponent, onMounted, ref } from 'vue'
 
+const NodeRemoteConfig = defineAsyncComponent(() => import('./NodeRemoteConfig.vue'))
 const devices = ref([])
+const remoteDevices = ref([])
+const remoteTarget = ref(null)
 const editing = ref(false)
 const busy = ref(false)
 const error = ref('')
@@ -80,7 +83,10 @@ function importFile(event) {
   })
 }
 
-onMounted(() => run(refresh))
+onMounted(() => {
+  run(refresh)
+  request('/remote-config').then(response => response.json()).then(ids => { remoteDevices.value = ids }).catch(() => {})
+})
 </script>
 
 <template>
@@ -104,12 +110,16 @@ onMounted(() => run(refresh))
     </div>
     <p v-if="error" class="notice" role="alert">{{ error }}</p>
     <p v-if="notice" class="empty" role="status">{{ notice }}</p>
+    <NodeRemoteConfig v-if="remoteTarget" :key="remoteTarget.id" :device="remoteTarget" @close="remoteTarget = null" />
     <div class="table-wrap"><table>
-      <thead><tr><th>DevEUI</th><th>设备名称</th><th>备注</th><th>最后上报（北京时间）</th><th>操作</th></tr></thead>
+      <thead><tr><th>DevEUI</th><th>设备名称</th><th>类型码</th><th>备注</th><th>最后上报（北京时间）</th><th>操作</th></tr></thead>
       <tbody><tr v-for="device in devices" :key="device.id">
-        <td>{{ device.id.toUpperCase() }}</td><td>{{ device.name }}</td><td>{{ device.port || '—' }}</td>
+        <td>{{ device.id.toUpperCase() }}</td><td>{{ device.name }}</td>
+        <td>{{ device.deviceType ? '0x' + device.deviceType.toString(16).toUpperCase().padStart(4, '0') : '未设置' }}</td>
+        <td>{{ device.port || '—' }}</td>
         <td>{{ device.lastSeen ? format.format(new Date(device.lastSeen)) : '等待上报' }}</td>
-        <td><button type="button" :disabled="busy" @click="edit(device)">编辑</button></td>
+        <td><button type="button" :disabled="busy" @click="edit(device)">编辑</button>
+          <button v-if="remoteDevices.includes(device.id)" type="button" @click="remoteTarget = device">远程配置</button></td>
       </tr></tbody>
     </table></div>
   </section>

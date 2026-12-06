@@ -31,6 +31,31 @@ static int handle_ack_retrans(lora_config_t *config, int argc, char *argv[], cha
 static int handle_duty_cycle(lora_config_t *config, int argc, char *argv[], char *in, cfg_op op);
 static int handle_lorawan_class(lora_config_t *config, int argc, char *argv[], char *in, cfg_op op);
 
+static int timing_config(uint32_t *value, uint32_t minimum, uint32_t maximum,
+                         int argc, char *argv[], char *name, cfg_op op)
+{
+    if (op == CFG_READ) {
+        if (name) return sprintf(argv[0], "%s:%lu", name, (unsigned long)*value);
+        return sprintf(argv[0], "%lu", (unsigned long)*value);
+    }
+    if (argc != 1 || argv[0][0] < '0' || argv[0][0] > '9') return RAK_ARG_ERR;
+    char *end;
+    unsigned long result = strtoul(argv[0], &end, 10);
+    if (*end || result < minimum || result > maximum) return RAK_ARG_ERR;
+    *value = result;
+    return RAK_OK;
+}
+
+static int handle_app_interval(lora_config_t *config, int argc, char *argv[], char *in, cfg_op op)
+{
+    return timing_config(&config->app_interval, 10, 3600, argc, argv, in, op);
+}
+
+static int handle_gps_timeout(lora_config_t *config, int argc, char *argv[], char *in, cfg_op op)
+{
+    return timing_config(&config->gps_stime, 1, 300, argc, argv, in, op);
+}
+
 /** Structure for registering CONFIG commands */
 struct config_cmd {
     /** The name of the CONFIG command */
@@ -63,6 +88,8 @@ struct config_cmd config_cmds[] = {
                                        "retrans",               handle_ack_retrans,
                                        "duty",                  handle_duty_cycle,
                                        "class",                 handle_lorawan_class,               
+                                       "app_interval",          handle_app_interval,
+                                       "gps_stime",             handle_gps_timeout,
                                        //"cnt_up",                handle_up_cnt,
                                        //"cnt_down",              handle_down_cnt,
                                   };
@@ -184,7 +211,6 @@ static int write_config_string(lora_config_t *config, char *in)
 
 int write_config(char *in)
 {
-    
     int ret;
     ret = read_partition(PARTITION_0, (char *)&g_lora_config, sizeof(g_lora_config));
     if (ret < 0) {
@@ -193,11 +219,13 @@ int write_config(char *in)
    
     ret = write_config_string(&g_lora_config, in);
     if (ret < 0) {
+        read_partition(PARTITION_0, (char *)&g_lora_config, sizeof(g_lora_config));
         return ret;
     } 
       
     ret = write_partition(PARTITION_0, (char *)&g_lora_config, sizeof(g_lora_config));
     if (ret < 0) {
+        read_partition(PARTITION_0, (char *)&g_lora_config, sizeof(g_lora_config));
         return ret;
     }	
   

@@ -94,6 +94,7 @@ int8_t BME680_read( int16_t * temprature, uint32_t * pressure, uint32_t * humidi
     uint8_t rslt;
     uint8_t set_required_settings;
     struct bme680_field_data data = {0};
+    *resistance = UINT32_MAX;
 
     /* Set the temperature, pressure and humidity settings */
     gas_sensor.tph_sett.os_hum = BME680_OS_2X;
@@ -119,6 +120,7 @@ int8_t BME680_read( int16_t * temprature, uint32_t * pressure, uint32_t * humidi
     rslt = bme680_set_sensor_settings(set_required_settings,&gas_sensor);
     if( rslt != BME680_OK ){
         e_printf("BME680 set sensor settings ERROR\r\n");
+        return FAIL;
     }
     
     
@@ -126,6 +128,7 @@ int8_t BME680_read( int16_t * temprature, uint32_t * pressure, uint32_t * humidi
 
     if( rslt != BME680_OK ){
         e_printf("BME680 set sensor mode ERROR\r\n");
+        return FAIL;
     }
     
     bme680_get_profile_dur(&meas_period, &gas_sensor);
@@ -135,6 +138,7 @@ int8_t BME680_read( int16_t * temprature, uint32_t * pressure, uint32_t * humidi
     rslt = bme680_get_sensor_data(&data, &gas_sensor);
     if( rslt != BME680_OK ){
         e_printf("BME680 get sensor data ERROR\r\n");
+        return FAIL;
     }
 
     *temprature = data.temperature;
@@ -144,7 +148,8 @@ int8_t BME680_read( int16_t * temprature, uint32_t * pressure, uint32_t * humidi
     e_printf("T: %.2f degC, P: %.2f hPa, H %.2f %%rH ", data.temperature / 100.0f,
         data.pressure / 100.0f, data.humidity / 1000.0f );
     /* Avoid using measurements from an unstable heating setup */
-    if(data.status & BME680_GASM_VALID_MSK){
+    if ((data.status & (BME680_GASM_VALID_MSK | BME680_HEAT_STAB_MSK))
+        == (BME680_GASM_VALID_MSK | BME680_HEAT_STAB_MSK)) {
         e_printf(", G: %d ohms", data.gas_resistance);
         *resistance = data.gas_resistance;
     }

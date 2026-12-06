@@ -25,6 +25,9 @@
 #include "rw_sys.h"
 #ifdef RAK5205_HDC1080
 #include "hdc1080.h"
+#include "bh1750.h"
+#include "node_runtime.h"
+#include "sample_queue.h"
 #endif
 
 /*!
@@ -123,6 +126,8 @@ static uint32_t TxDutyCycleTime;
  * Timer to handle the application data transmission duty cycle
  */
 static TimerEvent_t TxNextPacketTimer;
+static TimerEvent_t JoinRetryTimer;
+static uint32_t JoinRetryBaseMs = 15000;
 
 /*!
  * Specifies the state of the application LED
@@ -191,6 +196,85 @@ static uint32_t APP_PORT_FLAG = 0;
 #define APP_PORT_ACC 4
 #define APP_PORT_GAS 5
 #define APP_PORT_AIR 6
+#define APP_PORT_CONFIG 20
+#define APP_PORT_SAMPLE_CONTROL 21
+#define APP_PORT_SAMPLE 22
+
+#ifdef RAK5205_HDC1080
+static uint8_t config_reply[10];
+static bool config_reply_pending;
+static uint8_t remote_request[10];
+static uint8_t remote_request_size;
+static uint8_t sample_control[34];
+static uint8_t sample_control_size;
+static bool sample_aux_due;
+static uint32_t sample_sent_sequence;
+static uint8_t sample_aux_frame[SAMPLE_FRAME_SIZE];
+static bool auxiliary_in_flight;
+static uint8_t gps_frame[25];
+static uint8_t gps_frame_size;
+static TimerEvent_t gps_schedule;
+static volatile bool gps_due;
+static bool gps_schedule_ready;
+static bool gps_moving;
+static bool gps_acquiring;
+static bool gps_reported;
+static TimerTime_t gps_started;
+static TimerTime_t last_movement;
+static TimerTime_t last_gps_report;
+
+static uint16_t ConfigReadU16(const uint8_t *bytes)
+{
+    return ((uint16_t)bytes[0] << 8) | bytes[1];
+}
+
+static void ConfigWriteU16(uint8_t *bytes, uint16_t value)
+{
+    bytes[0] = value >> 8;
+    bytes[1] = value & 0xff;
+}
+
+static uint32_t ControlReadU32(const uint8_t *bytes)
+{
+    return ((uint32_t)ConfigReadU16(bytes) << 16) | ConfigReadU16(bytes + 2);
+}
+
+static void ApplyRemoteConfig(const uint8_t *data, uint8_t size)
+{
+    if (size < 6 || data[0] != 1 || config_reply_pending) return;
+
+    uint8_t result = 0;
+    if (data[1] == 1 && size == 10) {
+        uint16_t interval = ConfigReadU16(data + 6);
+        uint16_t timeout = ConfigReadU16(data + 8);
+        if (interval < 10 || interval > 3600 || timeout < 1 || timeout > 300) {
+            result = 1;
+        } else if (interval != g_lora_config.app_interval || timeout != g_lora_config.gps_stime) {
+            uint32_t previous_interval = g_lora_config.app_interval;
+            uint32_t previous_timeout = g_lora_config.gps_stime;
+            g_lora_config.app_interval = interval;
+            g_lora_config.gps_stime = timeout;
+            if (write_partition(PARTITION_0, (char *)&g_lora_config, sizeof(g_lora_config)) != 0) {
+                g_lora_config.app_interval = previous_interval;
+                g_lora_config.gps_stime = previous_timeout;
+                result = 2;
+            } else if (previous_interval != interval) {
+                TimerStop(&TxNextPacketTimer);
+                TimerSetValue(&TxNextPacketTimer, (uint32_t)interval * 1000);
+                TimerStart(&TxNextPacketTimer);
+            }
+        }
+    } else if (data[1] != 0 || size != 6) {
+        result = 1;
+    }
+    config_reply[0] = 1;
+    config_reply[1] = result;
+    memcpy(config_reply + 2, data + 2, 4);
+    ConfigWriteU16(config_reply + 6, g_lora_config.app_interval);
+    ConfigWriteU16(config_reply + 8, g_lora_config.gps_stime);
+    config_reply_pending = true;
+}
+#endif
 
 static uint8_t PrepareTxFrame(uint8_t port, uint8_t * app_data, uint8_t * size ) {
 	double latitude, longitude = 0;
@@ -303,7 +387,8 @@ static uint8_t PrepareTxFrame(uint8_t port, uint8_t * app_data, uint8_t * size )
 				f_ret = SUCCESS;
 #ifdef RAK5205_HDC1080
 				uint32_t gas = resis / 10;
-				if (gas > UINT16_MAX) gas = UINT16_MAX;
+				if (resis == UINT32_MAX) gas = UINT16_MAX;
+				else if (gas >= UINT16_MAX) gas = UINT16_MAX - 1;
 				app_data[(*size)++] = 0x09;
 				app_data[(*size)++] = 0x02;
 				app_data[(*size)++] = gas >> 8;
@@ -319,6 +404,10 @@ static uint8_t PrepareTxFrame(uint8_t port, uint8_t * app_data, uint8_t * size )
 			int16_t hdc_temperature;
 			uint16_t hdc_humidity;
 			bool available = Hdc1080Read(&hdc_temperature, &hdc_humidity);
+			if (!available) {
+				DelayMs(15);
+				available = Hdc1080Read(&hdc_temperature, &hdc_humidity);
+			}
 			if (available)
 			{
 				e_printf("HDC1080: T=%d centi-C, RH=%u centi-pct\r\n",
@@ -397,26 +486,258 @@ static uint8_t PrepareTxFrame(uint8_t port, uint8_t * app_data, uint8_t * size )
 }
 
 #ifdef RAK5205_HDC1080
-static void PrepareCombinedFrame(bool include_gps)
+static void CollectSensors(uint8_t *data, uint8_t *size)
 {
 	uint8_t length = 0;
 	uint8_t part[11];
-	PrepareTxFrame(APP_PORT_GAS, AppData, &AppDataSize);
+	PrepareTxFrame(APP_PORT_GAS, data, size);
 	uint16_t battery = BoardBatteryMeasureVolage() / 10;
-	AppData[AppDataSize++] = 0x07;
-	AppData[AppDataSize++] = 0x02;
-	AppData[AppDataSize++] = battery >> 8;
-	AppData[AppDataSize++] = battery & 0xFF;
+	data[(*size)++] = 0x07;
+	data[(*size)++] = 0x02;
+	data[(*size)++] = battery >> 8;
+	data[(*size)++] = battery & 0xFF;
 	if (PrepareTxFrame(APP_PORT_ACC, part, &length) == SUCCESS)
 	{
-		memcpy(AppData + AppDataSize, part, length);
-		AppDataSize += length;
+		memcpy(data + (*size), part, length);
+		(*size) += length;
 	}
-	if (include_gps && PrepareTxFrame(APP_PORT_GPS, part, &length) == SUCCESS)
-	{
-		memcpy(AppData + AppDataSize, part, length);
-		AppDataSize += length;
+	uint16_t light;
+	uint8_t light_status = Bh1750Read(&light);
+	data[(*size)++] = 0xf0;
+	data[(*size)++] = 0x06;
+	data[(*size)++] = light_status;
+	ConfigWriteU16(data + (*size), light);
+	(*size) += 2;
+	if (NodeRuntimeReady()) {
+		uint32_t seconds = NodeRuntimeSeconds();
+		data[(*size)++] = 0xf0;
+		data[(*size)++] = 0x07;
+		ConfigWriteU16(data + (*size), NodeType());
+		ConfigWriteU16(data + (*size) + 2, seconds >> 16);
+		ConfigWriteU16(data + (*size) + 4, seconds);
+		ConfigWriteU16(data + (*size) + 6, NodePowerCount());
+		(*size) += 8;
 	}
+}
+
+static uint8_t recent_sensors[50];
+static uint8_t recent_sensor_size;
+static TimerTime_t recent_sensor_time;
+
+static bool QueueSensors(void)
+{
+    uint8_t values[SAMPLE_VALUES_SIZE];
+    memset(values, 0xff, sizeof(values));
+    values[0] = values[7] = 0x80;
+    values[1] = values[8] = 0;
+    values[19] = 2;
+    for (unsigned i = 0; i + 2 < recent_sensor_size;) {
+        uint16_t tag = ConfigReadU16(recent_sensors + i);
+        unsigned offset, length;
+        switch (tag) {
+        case 0x0267: offset = 0; length = 2; break;
+        case 0x0568: offset = 2; length = 1; break;
+        case 0x0673: offset = 3; length = 2; break;
+        case 0x0902: offset = 5; length = 2; break;
+        case 0xf001: offset = 7; length = 2; break;
+        case 0xf002: offset = 9; length = 2; break;
+        case 0x0702: offset = 11; length = 2; break;
+        case 0x0371: offset = 13; length = 6; break;
+        case 0xf006: offset = 19; length = 3; break;
+        case 0xf007: offset = 22; length = 8; break;
+        default: return false;
+        }
+        if (i + 2 + length > recent_sensor_size) return false;
+        memcpy(values + offset, recent_sensors + i + 2, length);
+        i += 2 + length;
+    }
+    return SampleQueuePush(values);
+}
+
+static void PrepareCombinedFrame(void)
+{
+    NodeRuntimeCheckpoint();
+    CollectSensors(recent_sensors, &recent_sensor_size);
+    recent_sensor_time = TimerGetCurrentTime();
+    memcpy(AppData, recent_sensors, recent_sensor_size);
+    AppDataSize = recent_sensor_size;
+}
+
+void NodePrintSensors(bool fresh)
+{
+    uint8_t sample[50];
+    uint8_t size = recent_sensor_size;
+    if (fresh) {
+        CollectSensors(sample, &size);
+    } else if (size) {
+        memcpy(sample, recent_sensors, size);
+    } else {
+        e_printf("ERROR: no sensor sample\r\n");
+        return;
+    }
+
+    e_printf("age_ms:%lu\r\n", fresh ? 0ul : (unsigned long)(TimerGetCurrentTime() - recent_sensor_time));
+    for (uint8_t i = 0; i + 2 < size;) {
+        uint16_t tag = ConfigReadU16(sample + i);
+        i += 2;
+        uint16_t word = i + 1 < size ? ConfigReadU16(sample + i) : 0;
+        switch (tag) {
+        case 0x0267: e_printf("board_temperature_dC:%d\r\n", (int16_t)word); break;
+        case 0x0568: e_printf("board_humidity_half_pct:%u\r\n", sample[i++]); continue;
+        case 0x0673: e_printf("pressure_dhPa:%u\r\n", word); break;
+        case 0x0902:
+            if (word == UINT16_MAX) e_printf("gas_resistance:invalid\r\n");
+            else e_printf("gas_resistance_10ohm:%u\r\n", word);
+            break;
+        case 0x0702: e_printf("battery_cV:%u\r\n", word); break;
+        case 0xf001:
+            if (word == 0x8000) e_printf("external_temperature:invalid\r\n");
+            else e_printf("external_temperature_cC:%d\r\n", (int16_t)word);
+            break;
+        case 0xf002:
+            if (word == UINT16_MAX) e_printf("external_humidity:invalid\r\n");
+            else e_printf("external_humidity_cPct:%u\r\n", word);
+            break;
+        case 0x0371:
+            e_printf("acceleration_mg:%d,%d,%d\r\n", (int16_t)word,
+                (int16_t)ConfigReadU16(sample + i + 2), (int16_t)ConfigReadU16(sample + i + 4));
+            i += 4;
+            break;
+        case 0xf006: {
+            uint8_t status = sample[i++];
+            uint16_t light = ConfigReadU16(sample + i);
+            e_printf("light_status:%u\r\n", status);
+            if (!(status & 6)) e_printf("light_lux:%.1f\r\n", light * ((status & 1) ? 2.0 : 0.5));
+            break;
+        }
+        case 0xf007: i += 6; break;
+        default: e_printf("ERROR: invalid sensor sample\r\n"); return;
+        }
+        i += 2;
+    }
+    e_printf("OK\r\n");
+}
+
+static void GpsScheduleEvent(void)
+{
+    gps_due = true;
+}
+
+static void GpsScheduleAfter(uint32_t milliseconds)
+{
+    TimerStop(&gps_schedule);
+    TimerSetValue(&gps_schedule, milliseconds);
+    TimerStart(&gps_schedule);
+}
+
+static void CollectGpsFrame(void)
+{
+    uint8_t length;
+    if (PrepareTxFrame(APP_PORT_GPS, gps_frame, &length) != SUCCESS) return;
+    uint16_t speed, course;
+    uint32_t utc;
+    GpsGetMotionDetails(&speed, &course, &utc);
+    if (course != UINT16_MAX) {
+        gps_frame[length++] = 0xf0;
+        gps_frame[length++] = 3;
+        ConfigWriteU16(gps_frame + length, course);
+        length += 2;
+    }
+    if (speed != UINT16_MAX) {
+        gps_frame[length++] = 0xf0;
+        gps_frame[length++] = 4;
+        ConfigWriteU16(gps_frame + length, speed);
+        length += 2;
+    }
+    if (utc) {
+        SampleClockSet(utc);
+        gps_frame[length++] = 0xf0;
+        gps_frame[length++] = 5;
+        ConfigWriteU16(gps_frame + length, utc >> 16);
+        ConfigWriteU16(gps_frame + length + 2, utc);
+        length += 4;
+    }
+    gps_frame_size = length;
+}
+
+static void TrackGps(bool motion)
+{
+    if (!gps_schedule_ready) return;
+    if (!motion && !gps_due) return;
+    TimerTime_t now = TimerGetCurrentTime();
+    if (motion) {
+        last_movement = now;
+        if (!gps_moving) {
+            gps_moving = true;
+            gps_due = true;
+        }
+    }
+    if (!gps_due) return;
+    gps_due = false;
+    if (!gps_acquiring) {
+        GpsStart();
+        LIS3DH_SetInt1Duration(2);
+        gps_started = now;
+        gps_reported = false;
+        gps_acquiring = true;
+        GpsScheduleAfter(1000);
+        return;
+    }
+    bool fixed = GpsFixIsFresh(20000);
+    bool collected = false;
+    if (fixed) {
+        uint16_t speed, course;
+        uint32_t utc;
+        GpsGetMotionDetails(&speed, &course, &utc);
+        if (speed != UINT16_MAX && speed >= 150) last_movement = now;
+        if ((utc || (uint32_t)(now - gps_started) >= 3000)
+            && (!gps_reported || (uint32_t)(now - last_gps_report) >= 15000)) {
+            CollectGpsFrame();
+            last_gps_report = now;
+            gps_reported = true;
+            collected = true;
+        }
+    }
+    bool quiet = (uint32_t)(now - last_movement) >= 120000;
+    bool timed_out = !fixed && (uint32_t)(now - (gps_reported ? last_gps_report : gps_started))
+        >= g_lora_config.gps_stime * 1000;
+    if (timed_out || (fixed && (gps_moving ? quiet : collected))) {
+        GpsStop();
+        gps_acquiring = false;
+        gps_moving = false;
+        GpsScheduleAfter(600000);
+    } else {
+        GpsScheduleAfter(1000);
+    }
+}
+
+static void SendAuxiliaryFrame(void)
+{
+    bool config = config_reply_pending;
+    if (!NextTx || auxiliary_in_flight || LoraSendWait) return;
+    bool history = false;
+    if (!config && !gps_frame_size && sample_aux_due) {
+        history = SampleQueueNext(sample_aux_frame, true)
+            && ControlReadU32(sample_aux_frame + 2) != sample_sent_sequence;
+        if (!history) sample_aux_due = false;
+    }
+    uint8_t size = config ? sizeof(config_reply) : history ? sizeof(sample_aux_frame) : gps_frame_size;
+    if (!size) return;
+    LoRaMacTxInfo_t txInfo;
+    if (LoRaMacQueryTxPossible(size, &txInfo) != LORAMAC_STATUS_OK) return;
+    McpsReq_t reply = {0};
+    reply.Type = MCPS_UNCONFIRMED;
+    reply.Req.Unconfirmed.fPort = config ? APP_PORT_CONFIG : history ? APP_PORT_SAMPLE : APP_PORT_GPS;
+    reply.Req.Unconfirmed.fBuffer = config ? config_reply : history ? sample_aux_frame : gps_frame;
+    reply.Req.Unconfirmed.fBufferSize = size;
+    reply.Req.Unconfirmed.Datarate = LORAWAN_DEFAULT_DATARATE;
+    if (LoRaMacMcpsRequest(&reply) == LORAMAC_STATUS_OK) {
+        if (config) config_reply_pending = false;
+        else if (history) sample_aux_due = false;
+        else gps_frame_size = 0;
+        auxiliary_in_flight = true;
+        NextTx = false;
+    }
 }
 #endif
 
@@ -534,6 +855,13 @@ void OnLed2TimerEvent(void) {
  */
 static void McpsConfirm_callback(McpsConfirm_t *mcpsConfirm)
 {
+#ifdef RAK5205_HDC1080
+	if (auxiliary_in_flight) {
+		auxiliary_in_flight = false;
+		NextTx = true;
+		return;
+	}
+#endif
 	if (mcpsConfirm->Status == LORAMAC_EVENT_INFO_STATUS_OK) 
 	{
 		switch (mcpsConfirm->McpsRequest) 
@@ -625,6 +953,22 @@ static void McpsIndication_callback(McpsIndication_t *mcpsIndication) {
 	if (mcpsIndication->RxData == true) {
 		dump_hex2str(mcpsIndication->Buffer, mcpsIndication->BufferSize);
 		switch (mcpsIndication->Port) {
+#ifdef RAK5205_HDC1080
+		case APP_PORT_CONFIG:
+			if (!mcpsIndication->Multicast && !remote_request_size
+			    && mcpsIndication->BufferSize >= 6 && mcpsIndication->BufferSize <= sizeof(remote_request)) {
+				memcpy(remote_request, mcpsIndication->Buffer, mcpsIndication->BufferSize);
+				remote_request_size = mcpsIndication->BufferSize;
+			}
+			break;
+		case APP_PORT_SAMPLE_CONTROL:
+			if (!mcpsIndication->Multicast && !sample_control_size && mcpsIndication->BufferSize >= 6
+			    && mcpsIndication->BufferSize <= sizeof(sample_control)) {
+				memcpy(sample_control, mcpsIndication->Buffer, mcpsIndication->BufferSize);
+				sample_control_size = mcpsIndication->BufferSize;
+			}
+			break;
+#endif
 		case 1: // The application LED can be controlled on port 1 or 2
 		case 2:
 			if (mcpsIndication->BufferSize == 1) {
@@ -810,15 +1154,34 @@ static void McpsIndication_callback(McpsIndication_t *mcpsIndication) {
  * \param   [IN] mlmeConfirm - Pointer to the confirm structure,
  *               containing confirm attributes.
  */
+static void OnJoinRetryTimerEvent(void)
+{
+    NextTx = true;
+    DeviceState = DEVICE_STATE_JOIN;
+}
+
+static void ScheduleJoinRetry(void)
+{
+    const uint32_t limit = 300000;
+    uint32_t delay = JoinRetryBaseMs < limit
+        ? JoinRetryBaseMs + randr(0, JoinRetryBaseMs / 5)
+        : limit - randr(0, 30000);
+    JoinRetryBaseMs = JoinRetryBaseMs >= limit / 2 ? limit : JoinRetryBaseMs * 2;
+    TimerStop(&JoinRetryTimer);
+    TimerSetValue(&JoinRetryTimer, delay);
+    TimerStart(&JoinRetryTimer);
+    e_printf("Retry OTAA join in %lu ms.\r\n", (unsigned long)delay);
+}
+
 static void MlmeConfirm_callback(MlmeConfirm_t *mlmeConfirm) {
-static uint8_t RetryCnt=0;
 	switch (mlmeConfirm->MlmeRequest) {
 	case MLME_JOIN: {
 		if (mlmeConfirm->Status == LORAMAC_EVENT_INFO_STATUS_OK) {
 			// Status is OK, node has joined the network
 			DeviceState = DEVICE_STATE_SEND;
 			e_printf("OTAA Join Success! \r\n");
-			RetryCnt=0;
+			TimerStop(&JoinRetryTimer);
+			JoinRetryBaseMs = 15000;
 			/* Switch LED 1 ON*/
 			GpioWrite(&Led2, 0);
 			TimerStart(&Led2Timer);
@@ -833,12 +1196,8 @@ static uint8_t RetryCnt=0;
 		} else {
 			// Join was not successful. Try to join again
 			e_printf("OTAA Join Failed! \r\n");
-			RetryCnt++;
-			if(RetryCnt <= 5)
-			{
-				DeviceState = DEVICE_STATE_JOIN;
-				e_printf("Retry OTAA join.\r\n");
-			}
+			DeviceState = DEVICE_STATE_SLEEP;
+			ScheduleJoinRetry();
 		}
 		break;
 	}
@@ -894,6 +1253,10 @@ int LoRaWAN_loop(void) {
 
 
 			TimerInit(&TxNextPacketTimer, OnTxNextPacketTimerEvent);
+			TimerInit(&JoinRetryTimer, OnJoinRetryTimerEvent);
+#ifdef RAK5205_HDC1080
+			TimerInit(&gps_schedule, GpsScheduleEvent);
+#endif
 
 			TimerInit(&LoraSendWaitTimer, LoraSendWaitTimerEvent);
 			TimerSetValue(&LoraSendWaitTimer, 3000);
@@ -911,25 +1274,26 @@ int LoRaWAN_loop(void) {
 				dump_hex2str(g_lora_config.dev_eui, 8);
 				e_printf("AppEui: ");
 				dump_hex2str(g_lora_config.app_eui, 8);
-				e_printf("AppKey: ");
-				dump_hex2str(g_lora_config.app_key, 16);
-
 				mlmeReq.Type = MLME_JOIN;
 
 				mlmeReq.Req.Join.DevEui = g_lora_config.dev_eui;
 				mlmeReq.Req.Join.AppEui = g_lora_config.app_eui;
 				mlmeReq.Req.Join.AppKey = g_lora_config.app_key;
 				mlmeReq.Req.Join.NbTrials = 3;				
-				if (NextTx == true) 
-				{	
-					e_printf("OTAA Join Start... \r\n");					
-					LoRaMacMlmeRequest(&mlmeReq);
-					LoraSendWait = true;
-					TimerSetValue(&LoraSendWaitTimer, 10000);
-					TimerStart(&LoraSendWaitTimer);					
-				}
-				
 				DeviceState = DEVICE_STATE_SLEEP;
+				if (NextTx == true)
+				{	
+					e_printf("OTAA Join Start... \r\n");
+					if (LoRaMacMlmeRequest(&mlmeReq) == LORAMAC_STATUS_OK) {
+						LoraSendWait = true;
+						TimerSetValue(&LoraSendWaitTimer, 10000);
+						TimerStart(&LoraSendWaitTimer);
+					} else {
+						ScheduleJoinRetry();
+					}
+				} else {
+					ScheduleJoinRetry();
+				}
 			}
 			else if(g_lora_config.join_mode[0] == 0xAB && g_lora_config.join_mode[1] == 0xAA)
 			{
@@ -981,6 +1345,13 @@ int LoRaWAN_loop(void) {
 		break;
 		case DEVICE_STATE_SEND: 
 		{
+#ifdef RAK5205_HDC1080
+			if (auxiliary_in_flight) {
+				TxDutyCycleTime = 1000;
+				DeviceState = DEVICE_STATE_CYCLE;
+				break;
+			}
+#endif
 			if (NextTx == true) 
 			{
 				if( AppPort == 224 )
@@ -991,24 +1362,22 @@ int LoRaWAN_loop(void) {
 				else
 				{
 #ifdef RAK5205_HDC1080
-					bool include_gps = false;
-					if (APP_PORT_FLAG & APP_PORT_GPS_FLAG)
-					{
-						double latitude, longitude;
-						if (GpsIsEnable() == false) GpsStart();
-						include_gps = GpsGetLatestGpsPositionDouble(&latitude, &longitude) == SUCCESS;
-						if (!include_gps && ++gps_retry_cnt < g_lora_config.gps_stime)
-						{
-							TxDutyCycleTime = 1000;
-							DeviceState = DEVICE_STATE_CYCLE;
-							break;
-						}
+					if (!gps_schedule_ready) {
+						gps_schedule_ready = true;
+						gps_due = true;
+						LIS3DH_SetInt1Duration(2);
 					}
-					gps_retry_cnt = 0;
-					PrepareCombinedFrame(include_gps);
-					if (GetBoardPowerSource() == BATTERY_POWER && GpsIsEnable()) GpsStop();
+					PrepareCombinedFrame();
 					APP_PORT_FLAG = 0;
 					app_port = APP_PORT_GAS;
+					sample_sent_sequence = 0;
+					sample_aux_due = SampleQueueEnabled();
+					if (sample_aux_due && QueueSensors() && SampleQueueNext(AppData, false)) {
+						AppDataSize = SAMPLE_FRAME_SIZE;
+						app_port = APP_PORT_SAMPLE;
+						AppData[1] |= 2;
+						sample_sent_sequence = ControlReadU32(AppData + 2);
+					}
 					next_time = g_lora_config.app_interval * 1000;
 					ret = SUCCESS;
 #else
@@ -1127,8 +1496,34 @@ int LoRaWAN_loop(void) {
 		break;
 		case DEVICE_STATE_SLEEP: 
 		{			
+#ifdef RAK5205_HDC1080
+			if (!ComplianceTest.Running) {
+				if (sample_control_size) {
+					if (sample_control[0] == 1) {
+						if (sample_control[1] == 0 && sample_control_size == 10) {
+							SampleClockSetFromPacket(ControlReadU32(sample_control + 2),
+							    ControlReadU32(sample_control + 6));
+						} else if (sample_control[1] == 1 && (sample_control_size - 2) % 4 == 0) {
+							for (unsigned i = 2; i + 4 <= sample_control_size; i += 4) {
+								SampleQueueAck(ControlReadU32(sample_control + i));
+							}
+						}
+					}
+					sample_control_size = 0;
+				}
+				if (remote_request_size && !config_reply_pending && !auxiliary_in_flight) {
+					ApplyRemoteConfig(remote_request, remote_request_size);
+					remote_request_size = 0;
+				}
+				SendAuxiliaryFrame();
+			}
+#endif
 			// Wake up through events
-			if( GpsIsEnable() == false && LoraSendWait == false ){				
+			if( GpsIsEnable() == false && LoraSendWait == false
+#ifdef RAK5205_HDC1080
+			    && !auxiliary_in_flight
+#endif
+			){
 				TimerLowPowerHandler( );
 			}			
 		}
@@ -1140,11 +1535,17 @@ int LoRaWAN_loop(void) {
 		break;
 	}
 		
-	if( Lis3dhGetIntState() == true)
+	bool motion = Lis3dhGetIntState();
+	if (motion)
 	{
+#ifndef RAK5205_HDC1080
 		DelayMs(100);
+#endif
 		Lis3dh_IntEventClear();
 	}
+#ifdef RAK5205_HDC1080
+	if (!ComplianceTest.Running) TrackGps(motion);
+#endif
 #ifdef GPS_PPS
 	if (GpsGetPpsDetectedState() == true) 
 	{

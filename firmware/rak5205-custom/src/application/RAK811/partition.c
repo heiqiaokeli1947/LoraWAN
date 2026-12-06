@@ -183,7 +183,12 @@ int write_partition(partition_index partition, char *in, uint16_t in_len)
     
     write_data(base_addr+sizeof(table_header_t), in, in_len);
 
+    if (memcmp((const void *)base_addr, &table, sizeof(table)) != 0
+        || memcmp((const void *)(base_addr + sizeof(table)), in, in_len) != 0) {
+        return -1;
+    }
     set_active_partition(partition);
+    if (get_active_partition(partition) != base_addr) return -1;
     
     return 0;
 }

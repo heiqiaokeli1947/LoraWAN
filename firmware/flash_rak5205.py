@@ -1,4 +1,4 @@
-"""Write and verify the built image on COM47 using the STM32 ROM loader."""
+"""Write and verify a RAK5205 image using the STM32 ROM loader."""
 
 import argparse
 import functools
@@ -60,7 +60,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("image", type=Path)
     parser.add_argument("backup", type=Path)
+    parser.add_argument("--port", default="COM47", help="Serial port for the target board (default: COM47)")
     parser.add_argument("--write", action="store_true", help="Erase image pages and program after preflight")
+    parser.add_argument("--require-empty-orchard-eeprom", action="store_true",
+                        help="Verify the first orchard installation has blank EEPROM state and queue regions")
     args = parser.parse_args()
     image = args.image.read_bytes()
     original = (args.backup / "flash.bin").read_bytes()
@@ -70,10 +73,12 @@ def main():
             and 8 < len(image) <= CONFIG_OFFSET and stack == 0x20004000
             and reset & 1 and FLASH <= reset < FLASH + len(image)):
         parser.exit(1, "Invalid backup or image layout\n")
+    if args.require_empty_orchard_eeprom and (any(eeprom[0x400:0x800]) or any(eeprom[0xa00:0xf00])):
+        parser.exit(1, "Orchard EEPROM area is occupied; do not overwrite it before identifying the existing data\n")
     padded = image + bytes(-len(image) % 4)
     pages = (len(padded) + PAGE_SIZE - 1) // PAGE_SIZE
     try:
-        with serial.Serial("COM47", 115200, parity=serial.PARITY_EVEN, timeout=3,
+        with serial.Serial(args.port, 115200, parity=serial.PARITY_EVEN, timeout=3,
                            write_timeout=3) as port:
             loader = Programmer(port)
             loader.sync()

@@ -1,5 +1,6 @@
 <script setup>
 import { onMounted, onUnmounted, ref } from 'vue'
+import OperationsInsights from './OperationsInsights.vue'
 
 const overview = ref(null)
 const failed = ref(false)
@@ -49,6 +50,7 @@ onUnmounted(() => { mounted = false; clearTimeout(timer); request?.abort() })
     <p v-if="failed" class="notice" role="status">运维数据暂时无法刷新。已显示的数据来自上次成功读取。</p>
     <p v-else-if="!overview" class="notice" role="status">正在读取运维数据…</p>
     <template v-if="overview">
+      <OperationsInsights :gateways="overview.gateways" />
       <article class="node ops-panel">
         <header class="ops-head">
           <h2>数据存储</h2>

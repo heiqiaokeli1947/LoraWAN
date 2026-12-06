@@ -4,6 +4,16 @@
 
 #include "rw_sys.h"
 #include "rw_lora.h"
+#ifdef RAK5205_HDC1080
+#include "node_runtime.h"
+extern void NodePrintSensors(bool fresh);
+static void sensor_read(int argc, char *argv[])
+{
+    if (argc == 1 && strcmp(argv[0], "sensor?") == 0) NodePrintSensors(false);
+    else if (argc == 2 && strcmp(argv[1], "READ") == 0) NodePrintSensors(true);
+    else e_printf("ERROR: invalid sensor command\r\n");
+}
+#endif
 
 
 /** Structure for registering CLI commands */
@@ -60,6 +70,10 @@ struct cli_cmd cli_cmds[] = {
                                  "signal",         lora_signal,
                                  "link_check",     lora_link_check,
                                  "get_config",     lora_read_config,
+#ifdef RAK5205_HDC1080
+                                 "sensor?",        sensor_read,
+                                 "sensor",         sensor_read,
+#endif
                                  "reload",         lora_reload,
                                  "set_config",     lora_write_config,
                                  "send",           lora_send,
@@ -638,6 +652,23 @@ static void lora_read_config(int argc, char *argv[])
         return;
     }
     
+#ifdef RAK5205_HDC1080
+    if (strcmp(argv[1], "runtime") == 0) {
+        if (!NodeRuntimeReady()) { out_error(RAK_ARG_ERR); return; }
+        e_printf("OK\r\nruntime_seconds:%lu,session_seconds:%lu,power_on_count:%u\r\n",
+            (unsigned long)NodeRuntimeSeconds(), (unsigned long)NodeSessionSeconds(), NodePowerCount());
+        return;
+    }
+    uint32_t value;
+    if (strcmp(argv[1], "runtime_seconds") == 0) value = NodeRuntimeSeconds();
+    else if (strcmp(argv[1], "power_on_count") == 0) value = NodePowerCount();
+    else if (strcmp(argv[1], "device_type") == 0) value = NodeType();
+    else goto legacy_read;
+    if (!NodeRuntimeReady()) { out_error(RAK_ARG_ERR); return; }
+    e_printf("OK\r\n%lu\r\n", (unsigned long)value);
+    return;
+legacy_read:
+#endif
     ret = read_config(argv[1], &out);
     if (ret < 0) {
         out_error(RAK_ARG_NOT_FIND);
@@ -661,6 +692,28 @@ static void lora_write_config(int argc, char *argv[])
         return;
     }
     
+#ifdef RAK5205_HDC1080
+    const char *separator = strchr(argv[1], ':');
+    if (separator) {
+        size_t length = separator - argv[1];
+        bool duration = length == 15 && strncmp(argv[1], "runtime_seconds", length) == 0;
+        bool boots = length == 14 && strncmp(argv[1], "power_on_count", length) == 0;
+        bool type = length == 11 && strncmp(argv[1], "device_type", length) == 0;
+        if (duration || boots || type) {
+            char *end;
+            const char *start = separator + 1;
+            if (*start < '0' || *start > '9') { out_error(RAK_ARG_ERR); return; }
+            unsigned long long value = strtoull(start, &end, type && start[0] == '0' && (start[1] == 'x' || start[1] == 'X') ? 16 : 10);
+            if (*end || value > (duration ? UINT32_MAX : UINT16_MAX)
+                || !NodeSetStats(duration ? value : NodeRuntimeSeconds(), type ? value : NodeType(), boots ? value : NodePowerCount())) {
+                out_error(RAK_ARG_ERR);
+            } else {
+                e_printf("OK\r\n");
+            }
+            return;
+        }
+    }
+#endif
     ret = write_config(argv[1]);
     if (ret < 0) {
         out_error(ret);

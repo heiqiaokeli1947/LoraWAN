@@ -8,13 +8,16 @@ import { gatewayMarker } from './gatewayMarker'
 
 const props = defineProps({
   sensors: { type: Array, required: true },
-  gatewayNames: { type: Object, default: () => ({}) }
+  gatewayNames: { type: Object, default: () => ({}) },
+  initialDeviceId: { type: String, default: '' }
 })
 const palette = ['#08795c', '#a74515', '#7543a8', '#9f245b', '#725100', '#00758a']
 const nodes = computed(() => props.sensors.map(({ device }, index) => ({
   ...device, color: palette[index % palette.length]
 })))
-const selectedIds = ref(nodes.value.map(node => node.id))
+const initialSelection = () => nodes.value.map(node => node.id)
+  .filter(id => !props.initialDeviceId || id === props.initialDeviceId)
+const selectedIds = ref(initialSelection())
 const selectedNodes = computed(() => nodes.value.filter(node => selectedIds.value.includes(node.id)))
 const histories = ref([])
 const rows = computed(() => histories.value.flatMap(({ node, readings }) =>
@@ -322,11 +325,12 @@ function setBasemap() {
 }
 
 watch([selectedIds, interval], queueLoad)
+watch(() => props.initialDeviceId, () => { selectedIds.value = initialSelection() })
 watch(basemap, setBasemap)
 watch(() => nodes.value.map(node => node.id).join(','), (ids, previous) => {
   const current = ids ? ids.split(',') : []
   const known = previous ? previous.split(',') : []
-  selectedIds.value = current.filter(id => !known.includes(id) || selectedIds.value.includes(id))
+  selectedIds.value = current.filter(id => selectedIds.value.includes(id) || (!props.initialDeviceId && !known.includes(id)))
 })
 watch([tracks, gatewayLocations], () => draw())
 watch(gatewayNamesKey, () => draw(false))
