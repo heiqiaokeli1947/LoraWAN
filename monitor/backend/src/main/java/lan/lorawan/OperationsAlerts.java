@@ -4,12 +4,15 @@ import java.time.Duration;
 import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.util.LinkedHashMap;
+import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 
 @RestController
@@ -129,27 +132,66 @@ class OperationsAlerts {
     }
 
     @GetMapping("/api/operations/alerts")
-    AlertOverview alerts() {
+    AlertOverview alerts(@RequestParam(defaultValue = "false") boolean resolved,
+                         @RequestParam(defaultValue = "") String search,
+                         @RequestParam(required = false) Level level,
+                         @RequestParam(defaultValue = "") String type,
+                         @RequestParam(defaultValue = "0") int days,
+                         @RequestParam(defaultValue = "1") int page) {
         var overview = operations.overview();
         var storage = overview.storage();
         boolean stale = age(overview.time(), storage == null ? started : storage.time()) >= 90;
         try {
-            return new AlertOverview(query("WHERE resolved_at IS NULL ORDER BY severity, changed_at DESC"),
-                    query("WHERE resolved_at IS NOT NULL ORDER BY resolved_at DESC LIMIT 20"), stale, nodeWarning, nodeCritical);
+            var where = new StringBuilder(resolved ? " WHERE resolved_at IS NOT NULL" : " WHERE resolved_at IS NULL");
+            var args = new ArrayList<Object>();
+            if (!search.isBlank()) {
+                where.append(" AND (LOWER(source) LIKE ? ESCAPE '!' OR LOWER(rule_key) LIKE ? ESCAPE '!')");
+                String pattern = "%" + search.strip().toLowerCase(Locale.ROOT).replace("!", "!!")
+                        .replace("%", "!%").replace("_", "!_") + "%";
+                args.add(pattern);
+                args.add(pattern);
+            }
+            if (level != null) {
+                where.append(" AND severity = ?");
+                args.add(level.name());
+            }
+            if (!type.isBlank()) {
+                where.append(" AND title = ?");
+                args.add(type);
+            }
+            if (resolved && days > 0) {
+                where.append(" AND resolved_at >= ?");
+                args.add(Instant.now().minus(Duration.ofDays(days)).toEpochMilli());
+            }
+            long total = database.queryForObject("SELECT COUNT(*) FROM operation_alerts" + where, Long.class, args.toArray());
+            int current = (int) Math.max(1, Math.min(page, (total + 19) / 20));
+            args.add((current - 1L) * 20);
+            String order = resolved ? "resolved_at DESC" : "severity, changed_at DESC";
+            var rows = query(where + " ORDER BY " + order + ", id DESC LIMIT 20 OFFSET ?", args.toArray());
+            var summary = database.queryForObject("""
+                    SELECT COUNT(DISTINCT source) AS sources,
+                    COUNT(CASE WHEN severity = 'CRITICAL' THEN 1 END) AS critical,
+                    COUNT(CASE WHEN severity = 'WARNING' THEN 1 END) AS warning
+                    FROM operation_alerts WHERE resolved_at IS NULL
+                    """, (row, index) -> new Summary(row.getLong(1), row.getLong(2), row.getLong(3)));
+            var types = database.queryForList("SELECT DISTINCT title FROM operation_alerts ORDER BY title", String.class);
+            return new AlertOverview(rows, current, total, summary, types, stale, nodeWarning, nodeCritical);
         } catch (org.springframework.dao.DataAccessException error) {
-            return new AlertOverview(List.of(), List.of(), true, nodeWarning, nodeCritical);
+            return new AlertOverview(List.of(), page, 0, null, List.of(), true, nodeWarning, nodeCritical);
         }
     }
 
-    private List<Alert> query(String condition) {
+    private List<Alert> query(String condition, Object... args) {
         return database.query("SELECT " + COLUMNS + " FROM operation_alerts " + condition,
                 (row, index) -> new Alert(row.getLong(1), row.getString(2), row.getString(3), row.getString(4),
-                        Level.valueOf(row.getString(5)), row.getLong(6), row.getLong(7), row.getObject(8, Long.class)));
+                        Level.valueOf(row.getString(5)), row.getLong(6), row.getLong(7), row.getObject(8, Long.class)), args);
     }
 
     enum Level { OK, WARNING, CRITICAL }
     record Rule(String source, String title, Level level, int samples) {}
     record Pending(Level level, int count) {}
     record Alert(long id, String key, String source, String title, Level level, long startedAt, long changedAt, Long resolvedAt) {}
-    record AlertOverview(List<Alert> active, List<Alert> resolved, boolean storageStale, int nodeWarning, int nodeCritical) {}
+    record Summary(long sources, long critical, long warning) {}
+    record AlertOverview(List<Alert> rows, int page, long total, Summary summary, List<String> types,
+                         boolean storageStale, int nodeWarning, int nodeCritical) {}
 }

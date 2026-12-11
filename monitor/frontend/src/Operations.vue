@@ -48,7 +48,7 @@ onUnmounted(() => { mounted = false; clearTimeout(timer); request?.abort() })
 <template>
   <section class="ops" aria-label="运维监控">
     <p v-if="failed" class="notice" role="status">运维数据暂时无法刷新。已显示的数据来自上次成功读取。</p>
-    <p v-else-if="!overview" class="notice" role="status">正在读取运维数据…</p>
+    <p v-else-if="!overview" class="notice" role="status"><span class="loading-spinner" aria-hidden="true"></span>正在读取运维数据…</p>
     <template v-if="overview">
       <OperationsInsights :gateways="overview.gateways" />
       <article class="node ops-panel">

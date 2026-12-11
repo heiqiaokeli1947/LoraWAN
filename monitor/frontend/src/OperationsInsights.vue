@@ -13,7 +13,15 @@ const focusSamples = ref(false)
 const alerts = ref(null)
 const trendError = ref(false)
 const alertError = ref(false)
+const alertBusy = ref(false)
+const trendBusy = ref(false)
 const showResolved = ref(false)
+const alertSearch = ref('')
+const alertLevel = ref('')
+const alertType = ref('')
+const alertDays = ref(0)
+const alertPage = ref(1)
+const alertPageCount = computed(() => Math.max(1, Math.ceil((alerts.value?.total ?? 0) / 20)))
 const ranges = [[1, '1 小时'], [6, '6 小时'], [24, '24 小时'], [168, '7 天'], [720, '30 天']]
 const grains = [[1, '1 分钟'], [5, '5 分钟'], [15, '15 分钟'], [60, '1 小时'], [360, '6 小时'], [1440, '1 天']]
 const storageMetrics = [
@@ -44,7 +52,15 @@ const scaled = value => number.format(value / activeMetric.value[3])
 const label = value => `${scaled(value)} ${activeMetric.value[2]}`
 const clock = timestamp => date.format(timestamp)
 const duration = seconds => seconds % 60 === 0 ? `${seconds / 60} 分钟` : `${seconds} 秒`
-const alertsToShow = computed(() => showResolved.value ? alerts.value?.resolved || [] : alerts.value?.active || [])
+const alertGroups = computed(() => {
+  const groups = new Map()
+  for (const alert of alerts.value?.rows ?? []) {
+    const key = alert.level + ':' + alert.title
+    if (!groups.has(key)) groups.set(key, [])
+    groups.get(key).push(alert)
+  }
+  return [...groups.values()]
+})
 
 function changeSource() {
   metric.value = options.value[0][0]
@@ -129,6 +145,7 @@ async function loadTrend() {
   const request = new AbortController()
   trendRequest = request
   const devices = sources.value
+  trendBusy.value = devices.length > 0
   if (!devices.length) return
   const query = new URLSearchParams({ metric: metric.value, hours: hours.value, minutes: minutes.value })
   try {
@@ -157,6 +174,8 @@ async function loadTrend() {
     trendError.value = failed
   } catch {
     if (trendRequest === request) trendError.value = true
+  } finally {
+    if (trendRequest === request) trendBusy.value = false
   }
 }
 
@@ -164,13 +183,31 @@ async function loadAlerts() {
   alertRequest?.abort()
   const request = new AbortController()
   alertRequest = request
+  alertBusy.value = true
   try {
-    alerts.value = await get('/api/operations/alerts', request)
+    const params = new URLSearchParams({ resolved: showResolved.value, search: alertSearch.value,
+      type: alertType.value, days: alertDays.value, page: alertPage.value })
+    if (alertLevel.value) params.set('level', alertLevel.value)
+    const data = await get('/api/operations/alerts?' + params, request)
+    if (alertRequest !== request) return
+    alerts.value = data
+    alertPage.value = data.page
     alertError.value = false
   } catch {
     if (alertRequest === request) alertError.value = true
+  } finally {
+    if (alertRequest === request) alertBusy.value = false
   }
 }
+function filterAlerts() {
+  alertPage.value = 1
+  loadAlerts()
+}
+function turnAlertPage(step) {
+  alertPage.value += step
+  loadAlerts()
+}
+watch([showResolved, alertLevel, alertType, alertDays], filterAlerts)
 
 watch([source, metric, hours, minutes, () => sources.value.map(device => device.id).join(',')], () => {
   trend.value = null
@@ -195,20 +232,43 @@ onUnmounted(() => {
     <header>
       <h2>告警中心</h2>
       <div class="alert-toggles">
-        <button type="button" :aria-pressed="!showResolved" @click="showResolved = false">当前 {{ alerts?.active.length ?? '—' }}</button>
+        <button type="button" :aria-pressed="!showResolved" @click="showResolved = false">当前</button>
         <button type="button" :aria-pressed="showResolved" @click="showResolved = true">已恢复</button>
       </div>
     </header>
+    <p v-if="alerts?.summary">严重 {{ alerts.summary.critical }} · 警告 {{ alerts.summary.warning }} ·
+      涉及 {{ alerts.summary.sources }} 个告警来源</p>
+    <form class="trend-filters" @submit.prevent="filterAlerts">
+      <label>设备或来源 <input v-model="alertSearch" type="search" placeholder="名称或设备标识"></label>
+      <label>级别 <select v-model="alertLevel"><option value="">全部</option>
+        <option value="CRITICAL">严重</option><option value="WARNING">警告</option></select></label>
+      <label>类型 <select v-model="alertType"><option value="">全部</option>
+        <option v-for="type in alerts?.types" :key="type">{{ type }}</option></select></label>
+      <label v-if="showResolved">恢复时间 <select v-model.number="alertDays">
+        <option :value="0">全部</option><option :value="1">近一天</option><option :value="7">近七天</option>
+        <option :value="30">近三十天</option></select></label>
+      <div><button type="submit" :disabled="alertBusy">查询</button></div>
+    </form>
+    <p v-if="alertBusy" role="status"><span class="loading-spinner" aria-hidden="true"></span>正在读取告警…</p>
     <p v-if="alertError || alerts?.storageStale" class="notice" role="status">告警数据暂时无法完整刷新，请核查数据库状态。</p>
-    <p v-else-if="!alerts" role="status">正在读取告警…</p>
-    <p v-else-if="!alertsToShow.length" role="status">{{ showResolved ? '暂无已恢复告警。' : '当前没有告警。' }}</p>
-    <ul v-if="alertsToShow.length" class="alert-list">
-      <li v-for="alert in alertsToShow" :key="alert.id">
+    <p v-else-if="!alertBusy && !alertGroups.length" role="status">没有符合条件的告警。</p>
+    <div v-for="group in alertGroups" :key="group[0].level + group[0].title">
+      <details :open="group.length === 1">
+        <summary>{{ group[0].level === 'CRITICAL' ? '严重' : '警告' }} · {{ group[0].title }} · 本页 {{ group.length }} 条</summary>
+        <ul class="alert-list">
+      <li v-for="alert in group" :key="alert.id">
         <span class="alert-level" :class="alert.level.toLowerCase()">{{ alert.level === 'CRITICAL' ? '严重' : '警告' }}</span>
         <div><strong>{{ alert.title }}</strong><small>{{ alert.source }}</small></div>
         <small>{{ alert.resolvedAt ? '恢复于 ' + clock(alert.resolvedAt) : '开始于 ' + clock(alert.startedAt) }}</small>
       </li>
-    </ul>
+        </ul>
+      </details>
+    </div>
+    <div v-if="alertPageCount > 1" class="alert-toggles">
+      <button type="button" :disabled="alertBusy || alertPage <= 1" @click="turnAlertPage(-1)">上一页</button>
+      <span>第 {{ alertPage }} / {{ alertPageCount }} 页 · {{ alerts.total }} 条</span>
+      <button type="button" :disabled="alertBusy || alertPage >= alertPageCount" @click="turnAlertPage(1)">下一页</button>
+    </div>
     <details>
       <summary>告警规则</summary>
       <p>网关采集达到 90 秒未更新发出警告，180 秒为严重。曾上报的传感器
@@ -222,6 +282,7 @@ onUnmounted(() => {
       <h2>指标趋势</h2>
       <span class="chart-key">折线为均值 · 竖线为最小值至最大值</span>
     </header>
+    <p v-if="trendBusy" role="status"><span class="loading-spinner" aria-hidden="true"></span>正在读取趋势…</p>
     <div class="trend-filters">
       <label>监控对象<select v-model="source" @change="changeSource">
         <option value="storage">主节点存储</option>
@@ -289,7 +350,7 @@ onUnmounted(() => {
           :aria-valuetext="clock(time)" @input="selected = Number($event.target.value)" />
       </label>
     </div>
-    <p v-else-if="sources.length && !trendError" class="chart-empty" role="status">{{ trend ? '所选时段暂无样本。运维指标从功能启用时开始累计。' : '正在读取趋势…' }}</p>
+    <p v-else-if="sources.length && !trendError && !trendBusy" class="chart-empty" role="status">所选时段暂无样本。运维指标从功能启用时开始累计。</p>
   </article>
 </template>
 

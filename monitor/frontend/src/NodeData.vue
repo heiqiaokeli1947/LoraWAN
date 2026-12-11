@@ -1,7 +1,10 @@
 <script setup>
 import { computed, onMounted, onUnmounted, ref, shallowRef } from 'vue'
 
-const props = defineProps({ gatewayNames: { type: Object, default: () => ({}) } })
+const props = defineProps({
+  gatewayNames: { type: Object, default: () => ({}) },
+  initialDeviceId: { type: String, default: '' }
+})
 const metrics = [
   ['temperature', '板载温度', '°C'], ['humidity', '板载湿度', '%'],
   ['externalTemperature', '外接温度', '°C'], ['externalHumidity', '外接湿度', '%'],
@@ -179,7 +182,8 @@ const directoryRequest = new AbortController()
 onMounted(async () => {
   try {
     devices.value = await api('/api/devices', null, directoryRequest.signal)
-    selected.value = [...devices.value].filter(d => d.lastSeen)
+    selected.value = devices.value.some(d => d.id === props.initialDeviceId) ? [props.initialDeviceId] :
+      [...devices.value].filter(d => d.lastSeen)
       .sort((a, b) => Date.parse(b.lastSeen) - Date.parse(a.lastSeen)).slice(0, 1).map(d => d.id)
     if (selected.value.length) run()
   } catch (e) {
@@ -223,7 +227,8 @@ onUnmounted(() => {
           </label>
         </div>
       </fieldset>
-      <button class="query-submit" :disabled="busy || !selected.length">{{ busy ? '查询中…' : '查询数据' }}</button>
+      <button class="query-submit" :disabled="busy || !selected.length">查询数据</button>
+      <p v-if="busy" role="status"><span class="loading-spinner" aria-hidden="true"></span>正在读取节点数据…</p>
       <p v-if="error" role="alert">{{ error }}</p>
     </form>
 

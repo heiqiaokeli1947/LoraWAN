@@ -18,6 +18,12 @@ const nodes = computed(() => props.sensors.map(({ device }, index) => ({
 const initialSelection = () => nodes.value.map(node => node.id)
   .filter(id => !props.initialDeviceId || id === props.initialDeviceId)
 const selectedIds = ref(initialSelection())
+const nodeSearch = ref('')
+const matchingNodes = computed(() => {
+  const term = nodeSearch.value.trim().toLowerCase()
+  return nodes.value.filter(node => [node.name, node.id, node.port]
+    .some(value => value?.toLowerCase().includes(term)))
+})
 const selectedNodes = computed(() => nodes.value.filter(node => selectedIds.value.includes(node.id)))
 const histories = ref([])
 const rows = computed(() => histories.value.flatMap(({ node, readings }) =>
@@ -389,12 +395,17 @@ onUnmounted(() => {
     <div class="map-layout">
     <aside class="map-filters" aria-label="地图筛选">
     <fieldset class="track-nodes">
-      <legend>轨迹节点</legend>
-      <label v-for="node in nodes" :key="node.id">
+      <legend>轨迹节点 · 已选 {{ selectedIds.length }}/{{ nodes.length }}</legend>
+      <input v-model="nodeSearch" class="track-search" type="search"
+        placeholder="搜索名称、DevEUI 或端口" aria-label="搜索轨迹节点">
+      <div v-if="matchingNodes.length" class="track-node-list" tabindex="0" aria-label="轨迹节点列表">
+      <label v-for="node in matchingNodes" :key="node.id">
         <input v-model="selectedIds" type="checkbox" :value="node.id">
         <span class="track-color" :style="{ backgroundColor: node.color }" aria-hidden="true"></span>
-        {{ node.name }} · {{ node.port }}
+        <span>{{ node.name }}<template v-if="node.port"> · {{ node.port }}</template></span>
       </label>
+      </div>
+      <p v-else class="empty">没有匹配的节点。</p>
     </fieldset>
     <div class="map-controls">
       <div class="map-dates">
@@ -403,7 +414,7 @@ onUnmounted(() => {
         <div class="map-presets">
           <button type="button" @click="preset(60)">最近 1 小时</button>
           <button type="button" @click="preset(1440)">最近 24 小时</button>
-          <button type="button" @click="queueLoad">刷新</button>
+          <button type="button" :disabled="loading" @click="queueLoad">刷新</button>
         </div>
       </div>
       <div class="range-slider">
@@ -435,7 +446,7 @@ onUnmounted(() => {
     </div>
     </div>
     <p v-if="error" class="empty" role="alert">{{ error }}</p>
-    <p v-if="loading" class="empty" role="status">正在读取所选时间段…</p>
+    <p v-if="loading" class="empty" role="status"><span class="loading-spinner" aria-hidden="true"></span>正在读取所选时间段…</p>
     <template v-else>
       <p v-if="truncated" class="empty">每个节点最多展示最新 10,000 条，可缩小时间范围查看更早记录。</p>
       <p v-if="!selectedIds.length" class="empty">请选择要查看的节点。</p>
@@ -451,9 +462,9 @@ onUnmounted(() => {
         </tr></tbody>
       </table></div>
       <div v-if="rows.length > pageSize" class="page-controls">
-        <button type="button" :disabled="page === 0" @click="page--">上一页</button>
+        <button type="button" :disabled="loading || page === 0" @click="page--">上一页</button>
         <span>{{ page + 1 }} / {{ Math.ceil(rows.length / pageSize) }}</span>
-        <button type="button" :disabled="(page + 1) * pageSize >= rows.length" @click="page++">下一页</button>
+        <button type="button" :disabled="loading || (page + 1) * pageSize >= rows.length" @click="page++">下一页</button>
       </div>
     </template>
   </section>

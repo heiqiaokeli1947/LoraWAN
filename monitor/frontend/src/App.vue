@@ -1,5 +1,5 @@
 <script setup>
-import { computed, defineAsyncComponent, onMounted, onUnmounted, ref } from 'vue'
+import { computed, defineAsyncComponent, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 
 const HistoryMap = defineAsyncComponent(() => import('./HistoryMap.vue'))
 const DeviceManagement = defineAsyncComponent(() => import('./DeviceManagement.vue'))
@@ -11,6 +11,19 @@ const dashboard = ref(null)
 const connection = ref(null)
 const error = ref(false)
 const selected = ref('')
+const detail = ref(null)
+async function toggleDevice(id) {
+  selected.value = selected.value === id ? '' : id
+  if (selected.value) {
+    await nextTick()
+    detail.value?.focus()
+  }
+}
+const queryDevice = ref('')
+const search = ref('')
+const statusFilter = ref('all')
+const page = ref(1)
+const pageSize = 12
 const mapDevice = ref('')
 const mode = ref(localStorage.getItem('monitor-layout') || 'auto')
 const active = computed(() => dashboard.value?.sensors.find(({ device }) => device.id === selected.value))
@@ -39,6 +52,30 @@ const formatter = new Intl.DateTimeFormat('zh-CN', {
 const date = value => value ? formatter.format(new Date(value)) : '暂无上报'
 const display = (value, precision) => Number.isFinite(value) ? value.toFixed(precision) : '—'
 const recent = sensor => sensor.readings[0] && Date.now() - Date.parse(sensor.readings[0].time) < 25 * 60_000
+const sensorStatus = sensor => recent(sensor) ? 'recent' : sensor.readings.length ? 'stale' : 'waiting'
+const statusLabels = { recent: '近期上报', stale: '上报超时', waiting: '等待上报' }
+const inventory = computed(() => dashboard.value?.sensors ?? [])
+const counts = computed(() => {
+  const result = { all: inventory.value.length, recent: 0, stale: 0, waiting: 0 }
+  inventory.value.forEach(sensor => result[sensorStatus(sensor)]++)
+  return result
+})
+const filtered = computed(() => {
+  const term = search.value.trim().toLowerCase()
+  return inventory.value.filter(sensor => {
+    const { id, name, port } = sensor.device
+    return (statusFilter.value === 'all' || statusFilter.value === sensorStatus(sensor)) &&
+      [id, name, port].some(value => value?.toLowerCase().includes(term))
+  })
+})
+const pageCount = computed(() => Math.max(1, Math.ceil(filtered.value.length / pageSize)))
+const visible = computed(() => filtered.value.slice((page.value - 1) * pageSize, page.value * pageSize))
+watch([search, statusFilter], () => { page.value = 1 })
+watch(pageCount, count => { page.value = Math.min(page.value, count) })
+function openData(device = '') {
+  queryDevice.value = device
+  view.value = 'nodeData'
+}
 const gatewayName = gateway => dashboard.value?.gateways[gateway.id.toLowerCase()] || gateway.id || '网关'
 
 function setMode(value) {
@@ -67,7 +104,7 @@ async function refresh() {
     connection.value = data.mqttConnected
     if (!historyOnly) {
       dashboard.value = data
-      if (!active.value) selected.value = data.sensors[0]?.device.id || ''
+      if (selected.value && !active.value) selected.value = ''
     }
     error.value = false
   } catch {
@@ -96,7 +133,7 @@ onUnmounted(() => { running = false; clearTimeout(timer); controller?.abort() })
         <button :aria-pressed="view === 'live'" @click="view = 'live'">实时监控</button>
         <button :aria-pressed="view === 'map'" @click="openMap()">地图轨迹</button>
         <button :aria-pressed="view === 'devices'" @click="view = 'devices'">设备管理</button>
-        <button :aria-pressed="view === 'nodeData'" @click="view = 'nodeData'">节点数据</button>
+        <button :aria-pressed="view === 'nodeData'" @click="openData()">节点数据</button>
         <button :aria-pressed="view === 'operations'" @click="view = 'operations'">运维监控</button>
       </nav>
       <div class="layout-picker" aria-label="显示模式">
@@ -108,18 +145,40 @@ onUnmounted(() => { running = false; clearTimeout(timer); controller?.abort() })
     <HistoryMap v-if="view === 'map' && dashboard" :sensors="dashboard.sensors"
       :gateway-names="dashboard.gateways" :initial-device-id="mapDevice" />
     <DeviceManagement v-if="view === 'devices'" />
-    <NodeData v-if="view === 'nodeData'" :gateway-names="dashboard?.gateways" />
+    <NodeData v-if="view === 'nodeData'" :gateway-names="dashboard?.gateways" :initial-device-id="queryDevice" />
     <Operations v-if="view === 'operations'" />
     <section v-if="dashboard && view === 'live'" class="sensor-panel" aria-label="传感器实时数据">
-      <label v-if="dashboard.sensors.length > 1" class="sensor-switcher">
-        选择设备
-        <select v-model="selected">
-          <option v-for="{ device } in dashboard.sensors" :key="device.id" :value="device.id">{{ device.name }}</option>
-        </select>
-      </label>
-      <div class="sensors">
-      <article v-for="sensor in dashboard.sensors" :key="sensor.device.id" class="node"
-        :class="{ 'sensor-selected': sensor.device.id === selected }">
+      <section class="node fleet">
+        <header><h2>设备总览</h2><input v-model="search" type="search" placeholder="搜索名称、DevEUI 或端口" aria-label="搜索设备"></header>
+        <div class="fleet-filters" aria-label="设备状态">
+          <button v-for="(label, key) in { all: '全部', ...statusLabels }" :key="key" type="button"
+            :aria-pressed="statusFilter === key" @click="statusFilter = key">{{ label }} {{ counts[key] }}</button>
+        </div>
+        <div v-if="visible.length" class="table-wrap fleet-table" tabindex="0" aria-label="设备列表">
+          <table>
+            <thead><tr><th scope="col">设备</th><th scope="col">状态</th><th scope="col">最近上报</th>
+              <th scope="col">板载温度 °C</th><th scope="col">外接温度 °C</th><th scope="col">电池 V</th></tr></thead>
+            <tbody><tr v-for="sensor in visible" :key="sensor.device.id" :class="{ chosen: selected === sensor.device.id }">
+              <th scope="row"><button type="button" :aria-pressed="selected === sensor.device.id"
+                @click="toggleDevice(sensor.device.id)">{{ sensor.device.name }}</button>
+                <small>{{ sensor.device.id.toUpperCase() }}</small></th>
+              <td><span class="status" :class="{ present: recent(sensor) }">{{ statusLabels[sensorStatus(sensor)] }}</span></td>
+              <td>{{ date(sensor.readings[0]?.time) }}</td>
+              <td>{{ display(sensor.latestMetrics?.temperature?.value, 1) }}</td>
+              <td>{{ display(sensor.latestMetrics?.externalTemperature?.value, 2) }}</td>
+              <td>{{ display(sensor.latestMetrics?.battery?.value, 2) }}</td>
+            </tr></tbody>
+          </table>
+        </div>
+        <p v-else class="empty">没有符合条件的设备。</p>
+        <div v-if="pageCount > 1" class="fleet-pages">
+          <button type="button" :disabled="page === 1" @click="page--">上一页</button>
+          <span>第 {{ page }} / {{ pageCount }} 页 · {{ filtered.length }} 台</span>
+          <button type="button" :disabled="page === pageCount" @click="page++">下一页</button>
+        </div>
+      </section>
+      <div v-if="active" ref="detail" class="sensors fleet-detail" tabindex="-1" aria-label="设备详情">
+      <article v-for="sensor in [active]" :key="sensor.device.id" class="node sensor-selected">
         <header class="node-head">
           <div><h2>{{ sensor.device.name }}</h2><p>{{ sensor.device.port }} · {{ sensor.device.id.toUpperCase() }}<template
             v-if="sensor.firmware === 'factory' || sensor.firmware === 'custom'"> · {{ sensor.firmware === 'factory' ? '原厂报文' : '定制报文' }}</template></p></div>
@@ -154,12 +213,13 @@ onUnmounted(() => { running = false; clearTimeout(timer); controller?.abort() })
             <p v-else>暂无有效定位上报</p>
           </div>
           <button type="button" @click="openMap(sensor.device.id)">查看轨迹</button>
+          <button type="button" @click="openData(sensor.device.id)">查询历史</button>
         </div>
         <footer><span>最近上报 {{ date(sensor.readings[0]?.time) }}<template v-if="sensor.readings.length">（北京时间）</template></span>
           <span v-if="sensor.latestMetrics?.deviceType">
             类型 {{ sensor.latestMetrics.deviceType.value }} ·
-            累计 {{ sensor.latestMetrics.runtimeSeconds.value.toLocaleString('zh-CN') }} 秒 ·
-            上电 {{ sensor.latestMetrics.powerOnCount.value }} 次
+            累计 {{ sensor.latestMetrics.runtimeSeconds?.value?.toLocaleString('zh-CN') ?? '—' }} 秒 ·
+            上电 {{ sensor.latestMetrics.powerOnCount?.value ?? '—' }} 次
           </span>
           <span v-if="externalInvalid(sensor)" class="status">外接传感器无效</span>
           <span v-for="gateway in sensor.readings[0]?.gateways" :key="gateway.id">{{ gatewayName(gateway) }}<template v-if="gateway.rssi != null"> · {{ gateway.rssi }} dBm</template></span>
@@ -171,7 +231,6 @@ onUnmounted(() => { running = false; clearTimeout(timer); controller?.abort() })
       :device-id="active.device.id" :raw-lux="active.latestMetrics.lightLux?.value" />
     <section v-if="active && view === 'live'" class="history">
       <header class="section-head"><div><h2>最近上报</h2><p>北京时间 · 最近 48 条</p></div>
-        <label><span class="visually-hidden">选择传感器</span><select v-model="selected"><option v-for="{ device } in dashboard.sensors" :key="device.id" :value="device.id">{{ device.name }}</option></select></label>
       </header>
       <p v-if="!active.readings.length" class="empty">收到传感器的首条数据后，记录会在这里出现。</p>
       <div v-else class="table-wrap"><table>

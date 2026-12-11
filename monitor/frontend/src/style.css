@@ -163,3 +163,32 @@ tbody tr:hover{background:#edf7f4}
 @media(prefers-reduced-motion:reduce){
   button,.map-panel,.device-management,.sensors,.track-marker span,.gateway-cluster-branches:not([hidden]) .gateway-cluster-branch{animation:none;transition:none}
 }
+.fleet header,.fleet-filters,.fleet-pages{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.fleet header{justify-content:space-between;margin-bottom:12px}
+.fleet header h2{margin:0}
+.fleet input{width:min(100%,20rem);min-width:0;padding:8px 12px;border:1px solid #bad0d2;border-radius:8px;font:inherit}
+.fleet-filters{margin-bottom:10px}
+.fleet button{min-height:36px;padding:5px 9px}
+.fleet button[aria-pressed=true]{background:#164c45;color:white}
+.fleet-table table{width:100%;min-width:700px}
+.fleet-table :is(th,td){padding:7px 10px}
+.fleet-table th[scope=row]{max-width:15rem;white-space:normal}
+.fleet-table th[scope=row] button{white-space:normal;text-align:left}
+.fleet-table small{display:block;margin:3px 8px;color:#526a73;font-variant-numeric:tabular-nums}
+.fleet-table .chosen{background:#eaf5f1}
+.fleet-pages{justify-content:flex-end;margin-top:10px}
+.fleet-detail{margin-top:14px;scroll-margin-top:12px}
+@media(max-width:600px){
+  .fleet header{align-items:stretch}
+  .fleet input{width:100%}
+  .fleet-table th:first-child{position:sticky;left:0;background:#f5faf9;min-width:9rem}
+  .fleet-table .chosen th:first-child{background:#eaf5f1}
+}
+.map-layout{align-items:start}
+.track-search{width:100%;min-width:0;margin-bottom:6px;padding:6px 8px;border:1px solid var(--edge);border-radius:6px;font:inherit}
+.track-node-list{display:grid;gap:4px;max-height:min(15rem,32vh);overflow-y:auto;overscroll-behavior-y:contain;scrollbar-gutter:stable;padding:2px 4px 2px 2px}
+.track-node-list label span:last-child{overflow-wrap:anywhere}
+.loading-spinner{display:inline-block;width:.9em;height:.9em;margin-inline-end:.5em;vertical-align:-.08em;border:2px solid currentColor;border-inline-end-color:transparent;border-radius:50%;animation:loading-spin .8s linear infinite}
+@keyframes loading-spin{to{transform:rotate(360deg)}}
+@media(prefers-reduced-motion:reduce){.loading-spinner{animation:none}}
+main :is(button,input,select):disabled{opacity:.55;cursor:not-allowed}

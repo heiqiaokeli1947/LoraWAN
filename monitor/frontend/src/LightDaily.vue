@@ -5,6 +5,7 @@ const url = '/api/devices/' + props.deviceId
 const exposure = ref(null)
 const transmission = ref(null)
 const status = ref('')
+const busy = ref('')
 const lux = computed(() => exposure.value && Number.isFinite(props.rawLux) ? props.rawLux / exposure.value.transmission : null)
 const number = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 2 })
 async function refresh() {
@@ -14,6 +15,9 @@ async function refresh() {
   transmission.value = exposure.value.transmission
 }
 async function request(save = false) {
+  if (busy.value) return
+  busy.value = save ? '正在保存校准…' : '正在读取光照统计…'
+  status.value = ''
   try {
     if (save) {
       const response = await fetch(url + '/light-calibration', { method: 'PUT',
@@ -24,6 +28,8 @@ async function request(save = false) {
     status.value = save ? '透过率已保存。' : ''
   } catch (error) {
     status.value = error.message
+  } finally {
+    busy.value = ''
   }
 }
 onMounted(() => request())
@@ -39,13 +45,14 @@ onMounted(() => request())
         有效样本覆盖 {{ number.format(exposure.coveredSeconds / 3600) }} / {{ number.format(exposure.elapsedSeconds / 3600) }} 小时</p>
       <form @submit.prevent="request(true)">
         <label>透光罩及滤片实测透过率
-          <input v-model.number="transmission" type="number" required min="0.01" max="1" step="0.01">
+          <input v-model.number="transmission" type="number" required min="0.01" max="1" step="0.01" :disabled="!!busy">
         </label>
-        <button type="submit">保存校准</button>
-        <button type="button" @click="request()">刷新统计</button>
+        <button type="submit" :disabled="!!busy">保存校准</button>
+        <button type="button" :disabled="!!busy" @click="request()">刷新统计</button>
       </form>
     </div>
-    <p v-if="status" class="light-content" role="status">{{ status }}</p>
+    <p v-if="busy || status" class="light-content" role="status"><span v-if="busy" class="loading-spinner" aria-hidden="true"></span>{{ busy || status }}</p>
+    <button v-if="!exposure && !busy && status" type="button" @click="request()">重试</button>
   </section>
 </template>
 
