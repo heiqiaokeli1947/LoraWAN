@@ -21,20 +21,18 @@ class OperationsAlerts {
     private final JdbcTemplate database;
     private final Operations operations;
     private final Telemetry telemetry;
-    private final Devices devices;
     private final int nodeWarning;
     private final int nodeCritical;
     private final Instant started = Instant.now();
     private final Map<String, Pending> pending = new LinkedHashMap<>();
 
-    OperationsAlerts(JdbcTemplate database, Operations operations, Telemetry telemetry, Devices devices,
+    OperationsAlerts(JdbcTemplate database, Operations operations, Telemetry telemetry,
                      @Value("${MONITOR_NODE_WARN_SECONDS:300}") int nodeWarning,
                      @Value("${MONITOR_NODE_CRITICAL_SECONDS:900}") int nodeCritical) {
         if (nodeWarning < 30 || nodeCritical <= nodeWarning) throw new IllegalArgumentException("Invalid node alert thresholds");
         this.database = database;
         this.operations = operations;
         this.telemetry = telemetry;
-        this.devices = devices;
         this.nodeWarning = nodeWarning;
         this.nodeCritical = nodeCritical;
     }
@@ -80,14 +78,11 @@ class OperationsAlerts {
             }
         }
         if (brokerOnline) {
-            for (var device : devices.list()) {
-                var last = database.query("""
-                        SELECT recorded_at FROM readings WHERE device = ?
-                        ORDER BY recorded_at DESC LIMIT 1
-                        """, (row, index) -> row.getObject(1, OffsetDateTime.class).toInstant(), device.id());
-                if (!last.isEmpty()) check(rules, device.id() + ":device", device.name(), "传感器上报中断",
-                        (double) age(now, last.get(0)), nodeWarning, nodeCritical, 1);
-            }
+            database.query("SELECT d.dev_eui, d.name, " + Devices.LAST_SEEN_SQL + " FROM devices d", row -> {
+                var last = row.getObject(3, OffsetDateTime.class);
+                if (last != null) check(rules, row.getString(1) + ":device", row.getString(2), "传感器上报中断",
+                        (double) age(now, last.toInstant()), nodeWarning, nodeCritical, 1);
+            });
         }
         updateAlerts(rules, now.toEpochMilli());
     }
@@ -131,6 +126,20 @@ class OperationsAlerts {
         return Duration.between(sample, now).toSeconds();
     }
 
+    @GetMapping("/api/operations/alerts/summary")
+    AlertCounts counts() {
+        return new AlertCounts(currentSummary(), nodeWarning, nodeCritical);
+    }
+
+    private Summary currentSummary() {
+        return database.queryForObject("""
+                    SELECT COUNT(DISTINCT source) AS sources,
+                    COUNT(CASE WHEN severity = 'CRITICAL' THEN 1 END) AS critical,
+                    COUNT(CASE WHEN severity = 'WARNING' THEN 1 END) AS warning
+                    FROM operation_alerts WHERE resolved_at IS NULL
+                    """, (row, index) -> new Summary(row.getLong(1), row.getLong(2), row.getLong(3)));
+    }
+
     @GetMapping("/api/operations/alerts")
     AlertOverview alerts(@RequestParam(defaultValue = "false") boolean resolved,
                          @RequestParam(defaultValue = "") String search,
@@ -168,12 +177,7 @@ class OperationsAlerts {
             args.add((current - 1L) * 20);
             String order = resolved ? "resolved_at DESC" : "severity, changed_at DESC";
             var rows = query(where + " ORDER BY " + order + ", id DESC LIMIT 20 OFFSET ?", args.toArray());
-            var summary = database.queryForObject("""
-                    SELECT COUNT(DISTINCT source) AS sources,
-                    COUNT(CASE WHEN severity = 'CRITICAL' THEN 1 END) AS critical,
-                    COUNT(CASE WHEN severity = 'WARNING' THEN 1 END) AS warning
-                    FROM operation_alerts WHERE resolved_at IS NULL
-                    """, (row, index) -> new Summary(row.getLong(1), row.getLong(2), row.getLong(3)));
+            var summary = currentSummary();
             var types = database.queryForList("SELECT DISTINCT title FROM operation_alerts ORDER BY title", String.class);
             return new AlertOverview(rows, current, total, summary, types, stale, nodeWarning, nodeCritical);
         } catch (org.springframework.dao.DataAccessException error) {
@@ -192,6 +196,7 @@ class OperationsAlerts {
     record Pending(Level level, int count) {}
     record Alert(long id, String key, String source, String title, Level level, long startedAt, long changedAt, Long resolvedAt) {}
     record Summary(long sources, long critical, long warning) {}
+    record AlertCounts(Summary summary, int nodeWarning, int nodeCritical) {}
     record AlertOverview(List<Alert> rows, int page, long total, Summary summary, List<String> types,
                          boolean storageStale, int nodeWarning, int nodeCritical) {}
 }

@@ -58,8 +58,21 @@ public class Telemetry {
     public Telemetry(JdbcTemplate database, Devices devices, ObjectMapper json,
                      @Value("${monitor.broker}") String broker,
                      @Value("${monitor.application}") String application,
-                     GatewayDirectory gatewayDirectory, Operations operations, RemoteNodeConfig remoteConfig) throws Exception {
+                     GatewayDirectory gatewayDirectory, Operations operations, RemoteNodeConfig remoteConfig,
+                     @Value("${spring.datasource.url}") String databaseUrl) throws Exception {
         this.database = database;
+        // Keep time-window and latest-sample lookups indexed even when a device
+        // mixes timestamped backlog, live packets and legacy untimed packets.
+        if (databaseUrl.startsWith("jdbc:postgresql:")) {
+            database.execute("""
+                    CREATE INDEX IF NOT EXISTS readings_effective_time
+                    ON readings(device, (COALESCE(sampled_at, recorded_at)) DESC, id DESC)
+                    """);
+            database.execute("""
+                    CREATE INDEX IF NOT EXISTS readings_effective_fix
+                    ON readings(device, (COALESCE(sampled_at, recorded_at)) DESC, id DESC) WHERE gps_fix
+                    """);
+        }
         this.devices = devices;
         this.json = json;
         mqtt = new MqttClient(broker, "sensor-monitor-" + UUID.randomUUID(), new MemoryPersistence());
@@ -148,21 +161,49 @@ public class Telemetry {
         return value.isNumber() ? value.asDouble() : null;
     }
 
-    @GetMapping("/api/dashboard")
-    public Dashboard dashboard() {
-        var sensors = devices.list().stream().map(device -> {
-            var readings = database.query("""
-                SELECT COALESCE(sampled_at, recorded_at), frame, metrics, gateways, fport FROM readings
-                WHERE device = ? AND (fport IS NULL OR fport <> 2)
-                ORDER BY COALESCE(sampled_at, recorded_at) DESC, id DESC LIMIT 48
-                """, this::reading, device.id());
-            Map<String, Metric> latest = new LinkedHashMap<>();
-            String firmware = readings.isEmpty() ? "unknown" : firmwareOf(readings.get(0));
-            for (Reading reading : readings) {
-                if (!firmware.equals(firmwareOf(reading))) break;
-                reading.metrics().fields().forEachRemaining(field ->
-                        latest.putIfAbsent(field.getKey(), new Metric(field.getValue(), reading.time())));
+    // Separate last receipt (connectivity) from latest sample (display value).
+    @GetMapping("/api/fleet")
+    public Fleet fleet() {
+        var sensors = database.query("""
+                SELECT d.dev_eui, d.name, d.port, r.fport, r.metrics,
+                       COALESCE(r.sampled_at, r.recorded_at), COALESCE(g.sampled_at, g.recorded_at), g.metrics,
+                       %s AS last_seen
+                FROM devices d
+                LEFT JOIN readings r ON r.id = (
+                    SELECT t.id FROM readings t WHERE t.device = d.dev_eui
+                      AND (t.fport IS NULL OR t.fport <> 2)
+                    ORDER BY COALESCE(t.sampled_at, t.recorded_at) DESC, t.id DESC LIMIT 1)
+                LEFT JOIN readings g ON g.id = (
+                    SELECT t.id FROM readings t WHERE t.device = d.dev_eui AND t.gps_fix = TRUE
+                    ORDER BY COALESCE(t.sampled_at, t.recorded_at) DESC, t.id DESC LIMIT 1)
+                ORDER BY d.name, d.dev_eui
+                """.formatted(Devices.LAST_SEEN_SQL), (row, index) -> {
+            var device = new Device(row.getString(1), row.getString(2), row.getString(3));
+            var position = row.getString(8) == null ? null :
+                    new Position(row.getObject(7, OffsetDateTime.class), parse(row.getString(8)));
+            JsonNode metrics = row.getString(5) == null ? null : parse(row.getString(5));
+            var port = row.getObject(4, Integer.class);
+            if (metrics != null && (port == null || port >= 3 && port <= 6)
+                    && (!metrics.has("temperature") || !metrics.has("battery"))) {
+                var parts = latestMetrics(recentReadings(device.id(), 48));
+                var combined = json.createObjectNode();
+                parts.forEach((name, item) -> combined.set(name, item.value()));
+                metrics = combined;
             }
+            return new FleetNode(device, row.getObject(9, OffsetDateTime.class),
+                    row.getObject(6, OffsetDateTime.class), metrics, position);
+        });
+        return new Fleet(connected(), sensors, gatewayDirectory.names(), Instant.now());
+    }
+
+    @GetMapping("/api/dashboard")
+    public Dashboard dashboard(@RequestParam(required = false) String deviceId) {
+        var sensors = devices.list().stream()
+                .filter(device -> deviceId == null || device.id().equalsIgnoreCase(deviceId))
+                .map(device -> {
+            var readings = recentReadings(device.id(), 48);
+            var latest = latestMetrics(readings);
+            String firmware = readings.isEmpty() ? "unknown" : firmwareOf(readings.get(0));
             var positions = database.query("""
                 SELECT recorded_at, metrics FROM readings
                 WHERE device = ? AND gps_fix = TRUE ORDER BY COALESCE(sampled_at, recorded_at) DESC, id DESC LIMIT 1
@@ -172,6 +213,26 @@ public class Telemetry {
                     positions.stream().findFirst().orElse(null), firmware);
         }).toList();
         return new Dashboard(mqtt.isConnected() && subscribed, sensors, gatewayDirectory.names());
+    }
+
+    private List<Reading> recentReadings(String device, int limit) {
+        return database.query("""
+                SELECT COALESCE(sampled_at, recorded_at), frame, metrics, gateways, fport FROM readings
+                WHERE device = ? AND (fport IS NULL OR fport <> 2)
+                ORDER BY COALESCE(sampled_at, recorded_at) DESC, id DESC LIMIT ?
+                """, this::reading, device, limit);
+    }
+
+    private static Map<String, Metric> latestMetrics(List<Reading> readings) {
+        Map<String, Metric> latest = new LinkedHashMap<>();
+        if (readings.isEmpty()) return latest;
+        String firmware = firmwareOf(readings.get(0));
+        for (Reading reading : readings) {
+            if (!firmware.equals(firmwareOf(reading))) break;
+            reading.metrics().fields().forEachRemaining(field ->
+                    latest.putIfAbsent(field.getKey(), new Metric(field.getValue(), reading.time())));
+        }
+        return latest;
     }
 
     @GetMapping("/api/connection")
@@ -372,5 +433,8 @@ public class Telemetry {
     record Sensor(Device device, List<Reading> readings, Map<String, Metric> latestMetrics,
                   Position lastPosition, String firmware) {}
     record Dashboard(boolean mqttConnected, List<Sensor> sensors, Map<String, String> gateways) {}
+    record FleetNode(Device device, OffsetDateTime lastSeen, OffsetDateTime sampledAt, JsonNode metrics,
+                     Position lastPosition) {}
+    record Fleet(boolean mqttConnected, List<FleetNode> sensors, Map<String, String> gateways, Instant time) {}
     record History(List<Reading> readings, boolean truncated) {}
 }

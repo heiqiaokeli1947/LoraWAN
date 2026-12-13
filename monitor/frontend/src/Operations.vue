@@ -1,7 +1,9 @@
 <script setup>
-import { onMounted, onUnmounted, ref } from 'vue'
+import { onMounted, onUnmounted, ref, watch } from 'vue'
 import OperationsInsights from './OperationsInsights.vue'
 
+const props = defineProps({ alertsOnly: Boolean, refreshKey: Number })
+const emit = defineEmits(['history'])
 const overview = ref(null)
 const failed = ref(false)
 const count = new Intl.NumberFormat('zh-CN')
@@ -27,30 +29,37 @@ let timer
 let request
 let mounted = false
 async function refresh() {
+  if (props.alertsOnly) return
+  clearTimeout(timer)
+  request?.abort()
   request = new AbortController()
-  const timeout = setTimeout(() => request.abort(), 5000)
+  const current = request
+  const timeout = setTimeout(() => current.abort(), 5000)
   try {
     const response = await fetch('/api/operations', { cache: 'no-store', signal: request.signal })
     if (!response.ok) throw new Error('Operations API unavailable')
     overview.value = await response.json()
     failed.value = false
   } catch {
-    failed.value = true
+    if (current === request) failed.value = true
   } finally {
     clearTimeout(timeout)
-    if (mounted) timer = setTimeout(refresh, 10_000)
+    if (mounted && current === request) timer = setTimeout(refresh, 10_000)
   }
 }
+watch(() => props.refreshKey, refresh)
 onMounted(() => { mounted = true; refresh() })
 onUnmounted(() => { mounted = false; clearTimeout(timer); request?.abort() })
 </script>
 
 <template>
   <section class="ops" aria-label="运维监控">
+    <OperationsInsights v-if="alertsOnly" :gateways="[]" alerts-only :refresh-key="refreshKey" @history="emit('history', $event)" />
+    <template v-else>
     <p v-if="failed" class="notice" role="status">运维数据暂时无法刷新。已显示的数据来自上次成功读取。</p>
     <p v-else-if="!overview" class="notice" role="status"><span class="loading-spinner" aria-hidden="true"></span>正在读取运维数据…</p>
     <template v-if="overview">
-      <OperationsInsights :gateways="overview.gateways" />
+      <OperationsInsights :gateways="overview.gateways" :refresh-key="refreshKey" />
       <article class="node ops-panel">
         <header class="ops-head">
           <h2>数据存储</h2>
@@ -105,6 +114,12 @@ onUnmounted(() => { mounted = false; clearTimeout(timer); request?.abort() })
           </div>
         </article>
       </div>
+    </template>
+    <details class="panel flow-panel">
+      <summary>系统数据流</summary>
+      <ol><li>节点采样</li><li>网关接收</li><li>ChirpStack 合并上行</li><li>MQTT 转发</li><li>监控服务解码</li><li>PostgreSQL 入库</li></ol>
+      <p>网关健康指标由采集器直接上报 MQTT。远程配置经 ChirpStack 排队，在节点上行后的接收窗口下发。</p>
+    </details>
     </template>
   </section>
 </template>

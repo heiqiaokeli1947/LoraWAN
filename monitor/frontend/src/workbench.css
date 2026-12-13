@@ -1,0 +1,142 @@
+.modal {width:min(430px,94vw);max-height:88dvh;border-radius:16px;padding:22px;overflow:auto}
+.modal[open] {animation:fade-in .2s ease}
+.modal .dialog-header {margin-bottom:14px}
+.modal .device-form,.import-fields {display:grid;gap:14px}
+.device-form label {display:grid;gap:5px;color:var(--muted);font-size:.88rem}
+.modal .device-form input {min-width:0;width:100%}
+.remote-config .device-form {grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+.remote-config header button {flex:none}
+.device-management {container:directory / inline-size}
+.device-management .section-head {border-bottom:1px solid var(--edge)}
+.section-head h2 small {margin-left:6px}
+.section-head p {margin-top:4px;font-size:.82rem}
+.directory-search {padding:15px 20px}
+.directory-search .icon-button {margin-left:auto}
+.directory-table td small {display:block;margin-top:2px;font-family:Consolas,monospace}
+.directory-table tr td:is(:first-child,:nth-child(3)) {max-width:300px;white-space:normal;overflow-wrap:anywhere}
+.directory-table td:last-child {width:213px}
+.directory-table .text-action {padding:6px 9px}
+@container directory (max-width:850px) {
+  .device-management .section-head {padding:16px}
+  .directory-search {padding:12px 16px}
+  .device-management .table-wrap {max-height:none}
+  .directory-table,.directory-table tbody {display:block}
+  .directory-table thead {display:none}
+  .directory-table tr {display:grid;grid-template-columns:minmax(0,1fr) auto;gap:8px;border-top:1px solid var(--edge);padding:12px 16px;align-items:start}
+  .directory-table tr td {padding:0;border:0;font-size:.86rem}
+  .directory-table tr td:nth-child(2) {justify-self:end;background:#edf3f6;color:#496676;padding:2px 7px;border-radius:5px;font-family:monospace}
+  .directory-table tr td:nth-child(3),.directory-table tr td:nth-child(4) {color:var(--muted)}
+  .directory-table tr td:last-child {grid-column:1/-1;width:auto;display:flex;justify-content:end}
+  .directory-table .text-action {background:#edf7f4;margin-left:8px;padding:6px 12px}
+}
+@container directory (max-width:520px) {
+  .directory-search .search-box,.directory-search input[type=search] {width:100%}
+  .directory-bar {gap:7px}
+  .directory-bar button {font-size:.84rem;padding-inline:9px}
+}
+.map-layout {grid-template-columns:clamp(270px,20vw,345px) minmax(0,1fr);align-items:stretch}
+.map-stage {display:flex;flex-direction:column}
+.map-viewport {position:relative;min-height:0;flex:1}
+.map-viewport .track-map {position:absolute;inset:0;width:100%;height:100%}
+.map-pending {position:absolute;left:50%;top:14px;transform:translateX(-50%);padding:8px 14px;font-size:.84rem;background:white;border-radius:16px;box-shadow:0 3px 10px #11363921;color:var(--accent);white-space:nowrap}
+.map-basemap .lucide,.filter-switch .lucide {width:15px;height:15px}
+.map-stage {container:map-panel / inline-size}
+@container map-panel (max-width:660px) {
+  .map-tools .lucide {display:none}
+  .map-tools .map-basemap button {padding:6px;font-size:.78rem}
+}
+.map-stage:not(.gis-expanded) .map-viewport {flex:1;min-height:clamp(380px,58dvh,800px)}
+.map-filters {padding:13px;min-width:0}
+.filter-switch {display:none}
+.track-nodes {position:relative;display:block}
+.track-nodes legend {font-size:.94rem}
+.clear-nodes {position:absolute;right:2px;top:-33px}
+.track-node-list {max-height:clamp(135px,24dvh,265px);width:100%;scrollbar-width:thin}
+.track-node-list label {gap:8px;padding:8px;min-width:0}
+.track-node-list label span:last-child {white-space:nowrap;text-overflow:ellipsis;overflow:hidden}
+.map-dates label {width:100%;display:grid;grid-template-columns:auto minmax(0,1fr);align-items:center;font-size:.82rem}
+.map-dates label input[type] {width:100%;font-size:.82rem;padding:5px;min-height:34px}
+.map-presets {gap:4px}
+.map-presets button,.map-basemap button {padding:5px 8px;font-size:.8rem}
+.map-basemap button {border:0;background:transparent}
+.map-basemap button[aria-pressed=true] {background:white;color:#087959;font-weight:600}
+.range-labels {font-size:.73rem;gap:2px}
+.gateway-toggle {display:flex;gap:7px;align-items:center;font-weight:550;padding-top:12px;margin-top:12px;border-top:1px solid var(--edge);font-size:.9rem}
+.map-summary {padding-top:7px;gap:5px}
+.gateway-label {font-size:.74rem}
+.gis-legend,.map-last {display:flex;gap:7px;align-items:center;flex-wrap:wrap;padding:9px 12px}
+.gis-legend {background:white;max-height:90px;overflow:auto}
+.gis-legend button {font-size:.82rem;padding:5px 10px;overflow-wrap:anywhere}
+.gis-legend i {width:8px;height:8px;flex:none;border-radius:50%}
+.map-last {font-size:.82rem;background:#f1f9f6;color:#316658;justify-content:space-between}
+.map-last button {color:var(--accent);padding:4px 8px;font-size:.83rem}
+.map-panel .table-wrap {border-bottom-left-radius:14px;border-bottom-right-radius:14px}
+.map-panel .gateway-pin:hover {background:#3a713e;color:white}
+.map-panel .map-tools {gap:6px}
+.map-panel .track-map .gateway-pin {min-height:0}
+@container map-panel (max-width:465px) {
+  .map-panel .map-tools {display:grid;grid-template-columns:repeat(2,minmax(0,1fr))}
+  .map-tools .map-basemap {justify-content:space-between}
+  .map-tools .map-basemap:last-child {grid-column:1/-1}
+  .map-tools .map-basemap button {flex:1;padding:6px 2px}
+  .map-tools .map-basemap:last-child .lucide {display:inline-block}
+}
+@container map-panel (max-width:295px) {
+  .map-tools .map-basemap button {font-size:.7rem}
+}
+@container shell (max-width:990px) {
+  .map-layout {grid-template-columns:minmax(0,1fr);padding:0 11px 12px}
+  .map-panel .section-head {padding:12px}
+  .map-panel .section-head p {display:none}
+  .filter-switch {display:flex;order:1;color:var(--accent)}
+  .map-panel:not(.filters-visible) .map-filters {display:none}
+  .map-stage:not(.gis-expanded) .map-viewport {min-height:clamp(290px,51dvh,620px)}
+  .map-tools {justify-content:start;gap:5px;padding:6px}
+  .map-basemap button {padding:6px 7px;font-size:.77rem}
+  .map-last {gap:4px;padding:7px}
+  .map-summary {max-height:88px;overflow:auto}
+}
+@container shell (max-width:480px) {
+  .map-panel .section-head {gap:5px}
+  .map-panel .fix-label {order:2;width:100%;background:none;padding:0;color:var(--muted)}
+  .map-presets button {padding-inline:5px}
+}
+.flow-panel {padding:18px 20px}
+.flow-panel summary {font-size:1.05rem;font-weight:600}
+.flow-panel ol {display:flex;align-items:center;flex-wrap:wrap;gap:8px;list-style:none;padding:0}
+.flow-panel li {display:flex;align-items:center;gap:10px;font-size:.88rem;font-weight:550;background:#eaf6f1;color:var(--accent);padding:8px 14px;border-radius:8px}
+.flow-panel li:not(:last-child)::after {content:"→"}
+.ops .chart-wrap {background:white;padding:12px}
+.ops .chart-wrap svg {max-height:355px}
+.ops .chart-legend {min-width:0}
+.ops .trend-filters {align-items:end;gap:14px;margin-bottom:14px}
+.ops .trend-filters select {background:white;width:100%}
+.ops .trend-filters button {min-height:37px}
+.ops .ops-stats div,.ops .ops-radio {border:none;background:#f5f8f9}
+.ops .ops-stats dd {font-size:1rem}
+.alert-totals {display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;margin:18px 0}
+.alert-totals button {display:grid;justify-items:start;justify-content:start;padding:15px;background:#f0f7f5;color:#166554;border:0}
+.alert-totals button:first-child {background:#fef0ef;color:#ac413b}
+.alert-totals button:nth-child(2) {background:#fef6e6;color:#976411}
+.alert-totals strong {font-size:1.9rem;line-height:1.2}
+.alarms details {border-top:1px solid var(--edge)}
+.alarms summary {padding:14px 6px;font-weight:600;font-size:.95rem;color:var(--ink)}
+.alarms details[open] summary {color:var(--accent)}
+.alarms .alert-list {margin:0 0 12px;max-height:50dvh;overflow:auto}
+.alarms .alert-list li {padding:12px 8px}
+.alarms li>* {overflow-wrap:anywhere;min-width:0}
+.alarms>.alert-toggles {justify-content:end;align-items:center;margin-top:12px}
+@container shell (max-width:680px) {
+  .ops .trend-filters {grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+  .ops .trend-filters button {width:100%}
+  .ops .alert-list li>small {flex-basis:100%}
+  .ops .alert-list li {gap:6px}
+  .alert-totals {gap:6px}
+  .alert-totals button {font-size:.8rem;padding:12px 9px}
+  .alert-totals strong {font-size:1.45rem}
+  .ops .chart-wrap {padding:4px}
+  .ops .ops-stats {grid-template-columns:repeat(2,minmax(0,1fr))}
+  .ops .ops-stats div {padding:9px}
+  .ops .ops-stats dd {font-size:.9rem}
+  .node-query .query-table {max-height:48vh}
+}

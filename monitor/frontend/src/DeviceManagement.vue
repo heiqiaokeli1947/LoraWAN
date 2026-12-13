@@ -1,8 +1,33 @@
 <script setup>
-import { defineAsyncComponent, onMounted, ref } from 'vue'
+import { Plus, FileUp, FileDown, RefreshCw, Search, X } from 'lucide-vue-next'
+import { shortName } from './requests'
+import { computed, defineAsyncComponent, onMounted, ref, watch } from 'vue'
 
 const NodeRemoteConfig = defineAsyncComponent(() => import('./NodeRemoteConfig.vue'))
+defineEmits(['history'])
+const modal = ref(null)
+const panel = ref('')
+function open(kind, device) {
+  error.value = notice.value = ''
+  if (kind === 'edit') edit(device)
+  if (kind === 'remote') remoteTarget.value = device
+  panel.value = kind
+  modal.value.showModal()
+}
+function close() {
+  if (!busy.value) modal.value.close()
+}
 const devices = ref([])
+const search = ref('')
+const scope = ref('all')
+const page = ref(1)
+const matches = computed(() => devices.value.filter(d =>
+  (scope.value !== 'remote' || remoteDevices.value.includes(d.id)) &&
+  [d.id, d.name, d.port].some(v => v?.toLowerCase().includes(search.value.trim().toLowerCase()))))
+const pages = computed(() => Math.max(1, Math.ceil(matches.value.length / 15)))
+const visible = computed(() => matches.value.slice((page.value - 1) * 15, page.value * 15))
+watch([search, scope], () => { page.value = 1 })
+watch(pages, max => { page.value = Math.min(page.value, max) })
 const remoteDevices = ref([])
 const remoteTarget = ref(null)
 const editing = ref(false)
@@ -17,7 +42,7 @@ const format = new Intl.DateTimeFormat('zh-CN', {
 const excel = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
 
 async function request(path = '', options) {
-  const response = await fetch('/api/devices' + path, { cache: 'no-store', ...options })
+  const response = await fetch('/api/devices' + path, { signal: AbortSignal.timeout(30000), cache: 'no-store', ...options })
   if (!response.ok) {
     const body = await response.json().catch(() => ({}))
     throw new Error(body.message || '请求失败，请重试。')
@@ -27,6 +52,12 @@ async function request(path = '', options) {
 
 async function refresh() {
   devices.value = await (await request()).json()
+  try {
+    remoteDevices.value = await (await request('/remote-config')).json()
+  } catch {
+    remoteDevices.value = []
+    error.value = '暂时无法获取远程配置权限，请刷新重试。'
+  }
 }
 
 async function run(action, message = '正在读取设备…') {
@@ -50,6 +81,9 @@ function edit(device) {
 
 function reset() {
   editing.value = false
+  remoteTarget.value = null
+  panel.value = ''
+  error.value = ''
   form.value = blank()
 }
 
@@ -63,7 +97,7 @@ function save() {
     await request('', {
       method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(form.value)
     })
-    reset()
+    modal.value.close()
     await refresh()
     notice.value = '设备已保存。'
   }, '正在保存设备…')
@@ -78,7 +112,7 @@ function importFile(event) {
       method: 'POST', headers: { 'Content-Type': excel }, body: file
     })
     const { count } = await response.json()
-    reset()
+    modal.value.close()
     await refresh()
     notice.value = '已导入 ' + count + ' 台设备。'
   }, '正在导入 Excel…')
@@ -97,44 +131,66 @@ function exportDevices() {
   }, '正在生成 Excel…')
 }
 
-onMounted(() => {
-  run(refresh)
-  request('/remote-config').then(response => response.json()).then(ids => { remoteDevices.value = ids }).catch(() => {})
-})
+onMounted(() => run(refresh))
 </script>
 
 <template>
-  <section class="history device-management">
+  <section class="panel device-management">
     <header class="section-head">
-      <div><h2>设备管理</h2><p>在 ChirpStack 完成入网配置后，监控按 DevEUI 关联数据。</p></div>
-      <button type="button" :disabled="busy" @click="run(refresh)">刷新</button>
+      <div><h2>设备档案 <small>共 {{ devices.length }} 台</small></h2>
+        <p>已在 ChirpStack 注册的节点按 DevEUI 自动关联上报数据。</p></div>
+      <div class="directory-bar">
+        <button :disabled="!!busy" @click="open('import')"><FileUp/>导入</button>
+        <button :disabled="!!busy" @click="exportDevices"><FileDown/>导出</button>
+        <button class="primary" :disabled="!!busy" @click="open('create')"><Plus/>添加设备</button>
+      </div>
     </header>
-    <form class="device-form" @submit.prevent="save">
-      <label>DevEUI<input v-model.trim="form.id" required maxlength="16" pattern="[0-9A-Fa-f]{16}"
-        :readonly="editing" :disabled="!!busy" autocomplete="off" spellcheck="false"></label>
-      <label>设备名称<input v-model.trim="form.name" required maxlength="100" :disabled="!!busy"></label>
-      <label>备注<input v-model.trim="form.port" maxlength="100" :disabled="!!busy"></label>
-      <button type="submit" :disabled="busy">{{ editing ? '保存修改' : '添加设备' }}</button>
-      <button v-if="editing" type="button" :disabled="busy" @click="reset">取消</button>
-    </form>
-    <div class="device-import">
-      <button type="button" :disabled="!!busy" @click="exportDevices">导出 Excel</button>
-      <label>导入 Excel <input type="file" accept=".xlsx" :disabled="busy" @change="importFile"></label>
-      <p>使用导出的 .xlsx 表头。相同 DevEUI 会更新名称和备注。</p>
+    <div class="directory-bar directory-search">
+      <label class="search-box"><Search/><input v-model="search" aria-label="搜索设备档案" type="search" placeholder="名称、DevEUI 或备注"></label>
+      <select v-model="scope" aria-label="管理范围"><option value="all">全部设备</option><option value="remote">支持远程配置</option></select>
+      <small>{{ matches.length }} 台</small>
+      <button class="icon-button" aria-label="刷新设备" title="刷新设备" :disabled="!!busy" @click="run(refresh)"><RefreshCw :class="{ spin: !!busy }"/></button>
     </div>
-    <p v-if="error" class="notice" role="alert">{{ error }}</p>
-    <p v-if="busy || notice" class="empty" role="status"><span v-if="busy" class="loading-spinner" aria-hidden="true"></span>{{ busy || notice }}</p>
-    <NodeRemoteConfig v-if="remoteTarget" :key="remoteTarget.id" :device="remoteTarget" @close="remoteTarget = null" />
-    <div class="table-wrap"><table>
-      <thead><tr><th>DevEUI</th><th>设备名称</th><th>类型码</th><th>备注</th><th>最后上报（北京时间）</th><th>操作</th></tr></thead>
-      <tbody><tr v-for="device in devices" :key="device.id">
-        <td>{{ device.id.toUpperCase() }}</td><td>{{ device.name }}</td>
-        <td>{{ device.deviceType ? '0x' + device.deviceType.toString(16).toUpperCase().padStart(4, '0') : '未设置' }}</td>
+    <dialog ref="modal" class="modal" aria-label="设备操作" @cancel="busy && $event.preventDefault()" @close="reset">
+      <NodeRemoteConfig v-if="remoteTarget" :device="remoteTarget" @close="close" />
+      <template v-else>
+        <header class="dialog-header">
+          <h2>{{ panel === 'import' ? '从 Excel 导入' : editing ? '编辑设备' : '添加设备' }}</h2>
+          <button class="icon-button" :disabled="!!busy" aria-label="关闭" @click="close"><X/></button>
+        </header>
+        <div v-if="panel === 'import'" class="import-fields">
+          <p>请使用导出的 .xlsx 表头。选择文件后将直接导入，相同 DevEUI 会更新名称和备注。</p>
+          <input type="file" aria-label="导入 Excel" accept=".xlsx" :disabled="!!busy" @change="importFile">
+        </div>
+        <form v-else class="device-form" @submit.prevent="save">
+          <label>DevEUI<input v-model.trim="form.id" required maxlength="16" pattern="[0-9A-Fa-f]{16}" placeholder="16 位十六进制标识"
+            :readonly="editing" :disabled="!!busy" autocomplete="off" spellcheck="false"></label>
+          <label>设备名称<input v-model.trim="form.name" required maxlength="100" :disabled="!!busy"></label>
+          <label>备注<input v-model.trim="form.port" maxlength="100" :disabled="!!busy"></label>
+          <button type="submit" :disabled="!!busy">{{ editing ? '保存修改' : '添加设备' }}</button>
+        </form>
+      </template>
+      <p v-if="error" class="notice" role="alert">{{ error }}</p>
+      <p v-if="busy" role="status"><span class="loading-spinner"></span>{{ busy }}</p>
+    </dialog>
+    <p v-if="!panel && error" class="notice" role="alert">{{ error }}</p>
+    <p v-if="!panel && (busy || notice)" class="empty" role="status"><span v-if="busy" class="loading-spinner"></span>{{ busy || notice }}</p>
+    <div class="table-wrap"><table class="directory-table">
+      <thead><tr><th>设备名称 / DevEUI</th><th>类型码</th><th>备注</th><th>最后上报（北京时间）</th><th>操作</th></tr></thead>
+      <tbody><tr v-for="device in visible" :key="device.id">
+        <td><strong>{{ shortName(device) }}</strong><small>{{ device.id.toUpperCase() }}</small></td>
+        <td>{{ device.deviceType != null ? '0x' + device.deviceType.toString(16).toUpperCase().padStart(4, '0') : '未设置' }}</td>
         <td>{{ device.port || '—' }}</td>
         <td>{{ device.lastSeen ? format.format(new Date(device.lastSeen)) : '等待上报' }}</td>
-        <td><button type="button" :disabled="busy" @click="edit(device)">编辑</button>
-          <button v-if="remoteDevices.includes(device.id)" type="button" :disabled="!!busy" @click="remoteTarget = device">远程配置</button></td>
+        <td>
+          <button class="text-action" :disabled="!!busy" @click="$emit('history',device.id)">数据</button>
+          <button class="text-action" :disabled="!!busy" @click="open('edit',device)">编辑</button>
+          <button v-if="remoteDevices.includes(device.id)" class="text-action" :disabled="!!busy" @click="open('remote',device)">远程配置</button>
+        </td>
       </tr></tbody>
     </table></div>
+    <p v-if="!visible.length && !busy" class="empty">没有符合条件的设备。</p>
+    <div v-if="pages > 1" class="fleet-pages"><button :disabled="page === 1" @click="page--">上一页</button>
+      <span>{{ page }} / {{ pages }}</span><button :disabled="page === pages" @click="page++">下一页</button></div>
   </section>
 </template>

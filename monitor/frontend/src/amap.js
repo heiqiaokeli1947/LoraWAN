@@ -144,6 +144,7 @@ export async function createAmap(element, key, signal) {
       map.remove(overlays)
       overlays = []
     },
+    resize() { map.resize?.() },
     fit() {
       if (overlays.length) map.setFitView(overlays, true, [26, 55, 26, 55], 16)
     },

@@ -1,5 +1,6 @@
 <script setup>
-import { computed, onMounted, onUnmounted, ref, shallowRef } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, ref, shallowRef } from 'vue'
+import { fetchJson } from './requests'
 
 const props = defineProps({
   gatewayNames: { type: Object, default: () => ({}) },
@@ -25,6 +26,13 @@ const report = shallowRef(null)
 const trend = shallowRef(null)
 const page = shallowRef(null)
 const selectedRow = shallowRef(null)
+const detail = ref(null)
+const picker = ref(null)
+async function inspect(row) {
+  selectedRow.value = row
+  await nextTick()
+  detail.value.showModal()
+}
 const hover = ref(null)
 const cursors = ref([])
 const busy = ref(false)
@@ -61,10 +69,12 @@ const bucketLabel = computed(() => {
   const seconds = trend.value?.bucketSeconds
   return seconds ? number.format(seconds / 60) + ' 分钟' : ''
 })
-const width = 840
+const plotElement = ref(null)
+const width = ref(840)
+const resize = new ResizeObserver(entries => { width.value = Math.max(320, entries[0].contentRect.width) })
 const height = 265
 const left = 78
-const right = 816
+const right = computed(() => width.value - 16)
 const top = 21
 const bottom = 213
 const chart = computed(() => {
@@ -77,7 +87,7 @@ const chart = computed(() => {
   const min = Math.min(...points.map(p => p.min))
   const max = Math.max(...points.map(p => p.max))
   const pad = (max - min || Math.abs(max) || 1) * .08
-  const x = t => left + (Math.max(start, t) - start) / (end - start) * (right - left)
+  const x = t => left + (Math.max(start, t) - start) / (end - start) * (right.value - left)
   const y = n => bottom - (n - min + pad) / (max - min + 2 * pad) * (bottom - top)
   const series = current.ids.map((id, index) => {
     let previous
@@ -92,13 +102,23 @@ const chart = computed(() => {
       ranges: values.map(p => 'M' + p.x + ' ' + p.low + 'V' + p.high).join(' '),
       path: values.map(p => (p.move ? 'M' : 'L') + p.x + ' ' + p.y).join(' ') }
   })
+  const divisions = width.value < 490 ? 1 : width.value < 720 ? 2 : 4
   return {
     start, end, interval, x, series,
-    times: Array.from({ length: 5 }, (_, i) => start + (end - start) * i / 4),
+    times: Array.from({ length: divisions + 1 }, (_, i) => start + (end - start) * i / divisions),
     levels: Array.from({ length: 5 }, (_, i) => min - pad + (max - min + 2 * pad) * i / 4)
       .map(value => ({ value, y: y(value) }))
   }
 })
+const stats = computed(() => (chart.value?.series || []).map(({ id, color, values }) => {
+  const count = values.reduce((sum, point) => sum + point.count, 0)
+  if (!count) return { id, color, count }
+  const weighted = values.reduce((sum, point) => sum + point.average * point.count, 0)
+  const precision = ['latitude','longitude'].includes(report.value.metric) ? 6 : 3
+  const format = value => display(Number(value.toFixed(precision)))
+  return { id, color, count, mean: format(weighted / count),
+    min: format(Math.min(...values.map(p => p.min))), max: format(Math.max(...values.map(p => p.max))) }
+}))
 const hoverPoints = computed(() => chart.value?.series.flatMap(series =>
   series.values.filter(p => p.t === hover.value).map(p => ({ ...p, color: series.color }))) || [])
 function pointAt(event) {
@@ -106,16 +126,19 @@ function pointAt(event) {
   const transform = event.currentTarget.getScreenCTM()
   if (!transform) return
   const { x } = new DOMPoint(event.clientX, event.clientY).matrixTransform(transform.inverse())
-  const time = plot.start + (x - left) / (right - left) * (plot.end - plot.start)
+  const time = plot.start + (x - left) / (right.value - left) * (plot.end - plot.start)
   const timeAtPointer = Math.max(plot.start, Math.min(plot.end - 1, time))
   hover.value = Math.floor(timeAtPointer / plot.interval) * plot.interval
 }
 
 let controller
 async function api(path, params, signal) {
-  const response = await fetch(path + (params ? '?' + params : ''), { signal, cache: 'no-store' })
-  if (!response.ok) throw new Error('请求失败（HTTP ' + response.status + '）')
-  return response.json()
+  try {
+    return await fetchJson(path + (params ? '?' + params : ''), signal, 30000)
+  } catch (error) {
+    if (error.name === 'AbortError') throw new Error('查询超时，请缩小时间范围。')
+    throw new Error('请求失败，请重试（' + error.message + '）')
+  }
 }
 function queryParams(query, cursor) {
   const params = new URLSearchParams({ from: query.from, to: query.to })
@@ -164,6 +187,7 @@ function run() {
     error.value = '请选择 1 至 8 个节点及不超过 31 天的有效时间范围。'
     return
   }
+  picker.value.open = false
   load([], { ids: [...selected.value], from: new Date(from).toISOString(), to: new Date(to).toISOString(),
     metric: metric.value, resolution: resolution.value })
 }
@@ -180,6 +204,7 @@ const metricName = key => metrics.find(([name]) => name === key)?.[1] || ({
 
 const directoryRequest = new AbortController()
 onMounted(async () => {
+  resize.observe(plotElement.value)
   try {
     devices.value = await api('/api/devices', null, directoryRequest.signal)
     selected.value = devices.value.some(d => d.id === props.initialDeviceId) ? [props.initialDeviceId] :
@@ -191,13 +216,14 @@ onMounted(async () => {
   }
 })
 onUnmounted(() => {
+  resize.disconnect()
   directoryRequest.abort()
   controller?.abort()
 })
 </script>
 
 <template>
-  <section class="node-query" aria-labelledby="node-data-title">
+  <section ref="plotElement" class="node-query" aria-labelledby="node-data-title">
     <form class="query-panel" @submit.prevent="run">
       <header><h2 id="node-data-title">节点数据查询</h2><p>按收包时间查询 · 北京时间</p></header>
       <div class="query-controls">
@@ -216,8 +242,8 @@ onUnmounted(() => {
         <button v-for="[hours, label] in [[1, '近 1 小时'], [24, '近 24 小时'], [168, '近 7 天'], [720, '近 30 天']]"
           :key="hours" type="button" @click="preset(hours)">{{ label }}</button>
       </div>
-      <fieldset>
-        <legend>对比节点（{{ selected.length }}/8）</legend>
+      <details ref="picker" class="query-picker">
+        <summary>对比节点（{{ selected.length }}/8）<span v-for="id in selected" :key="id">{{ deviceName(id) }}</span></summary>
         <input v-model="search" type="search" placeholder="搜索名称或 DevEUI" aria-label="搜索节点">
         <div class="query-nodes">
           <label v-for="device in visibleDevices" :key="device.id">
@@ -226,30 +252,44 @@ onUnmounted(() => {
             <span>{{ device.name }} <small>{{ device.id.toUpperCase() }}</small></span>
           </label>
         </div>
-      </fieldset>
-      <button class="query-submit" :disabled="busy || !selected.length">查询数据</button>
+        <p v-if="!visibleDevices.length">没有匹配的设备。</p>
+      </details>
+      <button class="query-submit primary" :disabled="busy || !selected.length">查询数据</button>
       <p v-if="busy" role="status"><span class="loading-spinner" aria-hidden="true"></span>正在读取节点数据…</p>
-      <p v-if="error" role="alert">{{ error }}</p>
+      <p v-if="error" role="alert" class="notice">{{ error }}</p>
     </form>
 
     <section v-if="report" class="query-panel">
-      <header><h2>{{ activeMetric[1] }}趋势</h2><p>{{ activeMetric[2] }} · {{ bucketLabel }}聚合</p></header>
-      <ul class="query-legend">
+      <header><h2>{{ activeMetric[1] }}趋势</h2>
+        <p>{{ timestamp(report.from) }} 至 {{ timestamp(report.to) }} · {{ activeMetric[2] }} · {{ bucketLabel }}聚合</p>
+      </header>
+      <ul v-if="!chart" class="query-legend">
         <li v-for="(id, i) in report.ids" :key="id">
           <span :style="{ background: palette[i] }"></span>{{ deviceName(id) }}
         </li>
       </ul>
       <template v-if="chart">
+        <div class="series-summary" aria-label="各节点指标统计">
+          <div v-for="item in stats" :key="item.id" :style="{ borderLeftColor: item.color }">
+            <b>{{ deviceName(item.id) }}</b>
+            <template v-if="item.count">
+              <strong>{{ item.mean }} {{ activeMetric[2] }}</strong>
+              <small>均值 · {{ number.format(item.count) }} 个样本</small>
+              <small>最小 {{ item.min }} · 最大 {{ item.max }}</small>
+            </template>
+            <small v-else>暂无有效样本</small>
+          </div>
+        </div>
         <svg :viewBox="'0 0 ' + width + ' ' + height" role="img" :aria-label="activeMetric[1] + '时间趋势图'"
-          @pointermove="pointAt" @pointerleave="hover = null">
+          @pointerdown="pointAt" @pointermove="pointAt" @pointerleave="$event.pointerType === 'mouse' && (hover = null)">
           <g v-for="level in chart.levels" :key="level.value">
             <line :x1="left" :x2="right" :y1="level.y" :y2="level.y" class="chart-grid"/>
-            <text :x="left - 9" :y="level.y + 4" text-anchor="end">{{ display(level.value) }}</text>
+            <text :x="left - 9" :y="level.y + 4" text-anchor="end">{{ display(Number(level.value.toFixed(3))) }}</text>
           </g>
           <g v-for="(time, index) in chart.times" :key="time">
             <line :x1="chart.x(time)" :x2="chart.x(time)" :y1="top" :y2="bottom" class="chart-grid"/>
             <text :x="chart.x(time)" :y="bottom + 25"
-              :text-anchor="index === 0 ? 'start' : index === 4 ? 'end' : 'middle'">{{ timeFormatter.format(time) }}</text>
+              :text-anchor="index === 0 ? 'start' : index === chart.times.length - 1 ? 'end' : 'middle'">{{ timeFormatter.format(time) }}</text>
           </g>
           <g v-for="series in chart.series" :key="series.id" :stroke="series.color" :fill="series.color">
             <path :d="series.ranges" fill="none" opacity=".35" stroke-width="2"/>
@@ -268,7 +308,7 @@ onUnmounted(() => {
               最大 {{ display(point.max) }} · {{ point.count }} 个样本
             </span>
           </template>
-          <span v-else>将指针移到图上查看各节点的均值、范围和样本数。</span>
+          <span v-else>轻触或悬停在曲线上查看各节点的均值、范围和样本数。</span>
         </div>
       </template>
       <p v-else>所选节点在该时段没有此指标的有效值。</p>
@@ -285,7 +325,7 @@ onUnmounted(() => {
               <td>{{ timestamp(row.receivedAt) }}</td><td>{{ deviceName(row.device) }}</td>
               <td>{{ timestamp(row.sampledAt) }}</td><td>{{ display(row.metrics[activeMetric[0]]) }}</td>
               <td>{{ row.frame }}</td><td>{{ row.port ?? '—' }}</td>
-              <td><button type="button" @click="selectedRow = row">查看</button></td>
+              <td><button type="button" @click="inspect(row)">查看</button></td>
             </tr>
           </tbody>
         </table>
@@ -296,16 +336,16 @@ onUnmounted(() => {
         <span>第 {{ cursors.length + 1 }} 页 · 本页 {{ page.rows.length }} 条</span>
         <button type="button" :disabled="busy || !page.more" @click="next">下一页</button>
       </div>
-      <dialog v-if="selectedRow" open class="query-detail" aria-labelledby="query-detail-title" @keydown.esc="selectedRow = null">
+      <dialog v-if="selectedRow" ref="detail" class="query-detail modal" aria-labelledby="query-detail-title" @close="selectedRow = null">
         <header><h3 id="query-detail-title">{{ deviceName(selectedRow.device) }} · 报文详情</h3>
-          <button type="button" autofocus @click="selectedRow = null">关闭</button></header>
+          <button type="button" autofocus @click="detail.close()">关闭</button></header>
         <dl>
           <dt>收包时间</dt><dd>{{ timestamp(selectedRow.receivedAt) }}</dd>
           <dt>设备采样时间</dt><dd>{{ timestamp(selectedRow.sampledAt) }}</dd>
           <dt>采样序号</dt><dd>{{ selectedRow.sequence ?? '—' }}</dd>
         </dl>
         <table><tbody>
-          <tr v-for="(value, key) in selectedRow.metrics" :key="key"><th scope="row">{{ metricName(key) }}</th><td>{{ display(value) }}</td></tr>
+          <tr v-for="(value, key) in selectedRow.metrics" :key="key"><th scope="row">{{ metricName(key) }}</th><td>{{ key === 'gpsTime' && value ? timestamp(value * 1000) : display(value) }} {{ metrics.find(m => m[0] === key)?.[2] }}</td></tr>
         </tbody></table>
         <h4>接收网关</h4>
         <ul v-if="selectedRow.gateways.length">
@@ -327,32 +367,53 @@ onUnmounted(() => {
 .query-panel header p { margin: .25rem 0 .9rem; color: #496676; }
 .query-controls { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 13rem), 1fr)); gap: .65rem; }
 .query-controls label { display: grid; gap: .25rem; min-width: 0; }
-.query-panel input:not([type=checkbox]), .query-panel select { width: 100%; min-width: 0; border: 1px solid #bcd5d6; background: #f5faf9; border-radius: .55rem; padding: .5rem; font: inherit; }
-.query-panel button { border: 1px solid #bed5d5; background: #eef7f5; color: #154c47; border-radius: .55rem; padding: .4rem .7rem; font: inherit; cursor: pointer; }
-.query-panel button:disabled { opacity: .5; cursor: default; }
-.query-panel .query-submit { background: #115b52; color: white; margin-top: .75rem; }
+.query-panel input:not([type=checkbox]), .query-panel select { width: 100%; min-width: 0; }
+.query-panel .query-submit { margin-top: .9rem; }
+.query-picker { border-top: 1px solid var(--edge); padding-top: 10px; margin-top: 14px; }
+.query-picker summary { color: var(--accent); font-weight: 550; }
+.query-picker summary span { display: inline-block; font-weight: 400; background: #e7f6ef; padding: 4px 9px; border-radius: 7px; margin: 2px 4px; font-size: .86rem; overflow-wrap: anywhere; }
+.query-picker[open] summary { margin-bottom: 10px; }
+.query-nodes label { padding: 7px; border-radius: 6px; background: #f4f8f8; cursor: pointer; }
+.query-nodes label:has(:checked) { background: #dff6ec; }
+.query-nodes small { display: block; }
 .query-presets, .query-pages, .query-legend { display: flex; align-items: center; flex-wrap: wrap; gap: .5rem; margin: .65rem 0; }
 .query-panel fieldset { border: 1px solid #d5e4e5; border-radius: .65rem; min-width: 0; }
 .query-panel input[type=search] { max-width: 23rem; }
 .query-nodes { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 15rem), 1fr)); gap: .3rem; max-height: 9rem; overflow: auto; margin-top: .45rem; }
 .query-nodes label { display: flex; gap: .4rem; align-items: baseline; overflow-wrap: anywhere; }
 .query-nodes small { color: #496676; }
+.series-summary {display:flex;overflow:auto;gap:9px;padding-bottom:10px;scroll-snap-type:x proximity}
+.series-summary div {flex:0 0 auto;display:grid;grid-template-columns:auto 1fr;gap:4px 10px;border-left:3px solid;background:#f5f8fa;border-radius:5px;padding:9px 14px;align-items:center;scroll-snap-align:start}
+.series-summary b,.series-summary small:last-child {grid-column:1/-1}
+.series-summary b {font-size:.88rem;font-weight:550;overflow-wrap:anywhere;max-width:280px}
+.series-summary strong {font-size:1.02rem}
 .query-legend { list-style: none; padding: 0; gap: .5rem 1.1rem; }
 .query-legend li { display: flex; align-items: center; gap: .35rem; }
 .query-legend li span { width: 1.25rem; height: .23rem; border-radius: .15rem; }
-.query-panel svg { display: block; width: 100%; max-height: 24rem; background: #f4f9f9; border-radius: .75rem; }
-.query-panel svg text { fill: #385263; font-size: 13px; }
+.query-panel svg { display: block; width: 100%; touch-action:pan-y; cursor:crosshair; border-radius: .75rem; }
+.query-panel svg text { fill: #385263; font-size: 12px; }
 .chart-grid { stroke: #d2e3e1; }
 .query-tooltip { min-height: 2rem; display: flex; flex-wrap: wrap; gap: .25rem 1rem; margin-top: .5rem; font-size: .9rem; }
 .query-table { overflow: auto; max-height: 34rem; }
 .query-table table { min-width: 43rem; width: 100%; }
 .query-table thead { position: sticky; top: 0; background: #f0f7f6; }
 .query-pages { justify-content: flex-end; }
-.query-detail { position: fixed; inset: 10vh 0 auto; max-height: 80vh; width: min(37rem, 94vw); overflow: auto; z-index: 10; border: 1px solid #a8c3c4; border-radius: .8rem; box-shadow: 0 0 0 100vmax #11282955; }
+.query-detail { width:min(37rem,94vw) }
 .query-detail header, .query-detail dl { display: grid; grid-template-columns: 1fr auto; align-items: center; gap: .3rem; }
 .query-detail dd { margin: 0; }
 .query-detail li { overflow-wrap: anywhere; }
-.layout-phone .query-controls, .layout-phone .query-nodes { grid-template-columns: 1fr; }
-.layout-phone .query-panel svg text { font-size: 19px; }
-@media (max-width: 600px) { .query-panel svg text { font-size: 19px; } }
+.query-table button { color:var(--accent); }
+.query-table th:last-child, .query-table td:last-child { position: sticky; right:0; background:white; }
+.query-table thead { z-index:1; }
+.query-detail th,.query-detail td { white-space:normal; overflow-wrap:anywhere; padding:9px; }
+.query-detail dl { margin-block:14px; font-size:.9rem }
+.query-presets button { flex:1; white-space:nowrap; max-width:108px; padding-inline:6px; }
+@container shell (max-width:600px) {
+  .query-controls { grid-template-columns:repeat(2,minmax(0,1fr)) }
+  .query-controls label:nth-child(-n+2) { grid-column:span 2 }
+  .query-submit { width:100% }
+  .query-presets button { font-size:.78rem }
+  .query-pages { justify-content:center; font-size:.81rem }
+  .query-pages button { padding-inline:6px }
+}
 </style>

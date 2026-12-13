@@ -1,5 +1,7 @@
 <script setup>
-import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue'
+import { Map as MapIcon, Satellite, Route, Waypoints, LocateFixed, Maximize2, Minimize2, SlidersHorizontal } from 'lucide-vue-next'
+import { fetchJson } from './requests'
 import L from 'leaflet'
 import 'leaflet/dist/leaflet.css'
 import { createAmap, trackCoordinate } from './amap'
@@ -7,16 +9,40 @@ import { medianTrack } from './trackSmoothing'
 import { gatewayMarker } from './gatewayMarker'
 
 const props = defineProps({
+  refreshKey: Number,
   sensors: { type: Array, required: true },
   gatewayNames: { type: Object, default: () => ({}) },
   initialDeviceId: { type: String, default: '' }
 })
-const palette = ['#08795c', '#a74515', '#7543a8', '#9f245b', '#725100', '#00758a']
+const palette = ['#08795c', '#a74515', '#7543a8', '#9f245b', '#725100', '#00758a',
+  '#4161cc', '#bf4567', '#196940', '#734134', '#5933c7', '#978600']
 const nodes = computed(() => props.sensors.map(({ device }, index) => ({
-  ...device, color: palette[index % palette.length]
+  ...device, color: palette[index] ?? 'hsl(' + Math.round(index * 137.5 % 360) + ' 72% 36%)'
 })))
-const initialSelection = () => nodes.value.map(node => node.id)
-  .filter(id => !props.initialDeviceId || id === props.initialDeviceId)
+const emit = defineEmits(['history'])
+const expanded = ref(false)
+const showFilters = ref(false)
+const showGateways = ref(true)
+const latestFix = computed(() => props.sensors
+  .filter(sensor => selectedIds.value.includes(sensor.device.id) && sensor.lastPosition?.time)
+  .reduce((latest, sensor) => Math.max(latest, Date.parse(sensor.lastPosition.time)), 0))
+function showLatestFix() {
+  const end = Math.ceil(latestFix.value / minute) * minute + minute
+  baseStart.value = editorTime(end - 60 * minute)
+  baseEnd.value = editorTime(end)
+  low.value = 0
+  high.value = 1000
+}
+function closeExpanded(event) {
+  if (event.key === 'Escape') expanded.value = false
+}
+function initialSelection() {
+  if (props.initialDeviceId) return nodes.value.filter(n => n.id === props.initialDeviceId).map(n => n.id)
+  const latest = [...props.sensors].filter(s => s.lastPosition?.time)
+    .sort((a, b) => Date.parse(b.lastPosition.time) - Date.parse(a.lastPosition.time))[0]
+  const id = latest?.device.id || nodes.value[0]?.id
+  return id ? [id] : []
+}
 const selectedIds = ref(initialSelection())
 const nodeSearch = ref('')
 const matchingNodes = computed(() => {
@@ -25,14 +51,15 @@ const matchingNodes = computed(() => {
     .some(value => value?.toLowerCase().includes(term)))
 })
 const selectedNodes = computed(() => nodes.value.filter(node => selectedIds.value.includes(node.id)))
-const histories = ref([])
+const histories = shallowRef([])
 const rows = computed(() => histories.value.flatMap(({ node, readings }) =>
-  readings.map(row => ({ ...row, node }))
-).sort((a, b) => Date.parse(b.time) - Date.parse(a.time)))
+  readings.map(row => ({ ...row, node, epoch: Date.parse(row.time) }))
+).sort((a, b) => b.epoch - a.epoch))
 const mapElement = ref()
 const basemap = ref('street')
 const trackMode = ref('smooth')
 const basemapUnavailable = ref(false)
+const mapReady = ref(false)
 const mapNotice = ref('')
 const gatewayLocations = ref([])
 const gateways = computed(() => gatewayLocations.value.map(gateway => ({
@@ -124,14 +151,17 @@ async function load() {
     const [from, to] = interval.value.map(value => new Date(value).toISOString())
     const params = new URLSearchParams({ from, to })
     const nodesToLoad = selectedNodes.value
-    const results = await Promise.allSettled(nodesToLoad.map(async node => {
-      const response = await fetch('/api/map/devices/' + encodeURIComponent(node.id) + '/history?' + params, {
-        signal: request.signal, cache: 'no-store'
-      })
-      if (!response.ok) throw new Error()
-      const { readings, truncated } = await response.json()
-      return { node, readings, truncated }
-    }))
+    const signal = request.signal
+    const results = []
+    for (let i = 0; i < nodesToLoad.length; i += 3) {
+      if (signal.aborted) return
+      const batch = await Promise.allSettled(nodesToLoad.slice(i, i + 3).map(async node => {
+        const url = '/api/map/devices/' + encodeURIComponent(node.id) + '/history?' + params
+        const { readings, truncated } = await fetchJson(url, signal, 30000)
+        return { node, readings, truncated }
+      }))
+      results.push(...batch)
+    }
     if (revision !== version) return
     histories.value = results.flatMap(result => result.status === 'fulfilled' ? [result.value] : [])
     const failed = nodesToLoad.filter((node, index) => results[index].status === 'rejected')
@@ -165,7 +195,7 @@ function draw(fit = true) {
   if (amap) amap.clear()
   else features.clearLayers()
   const sites = new Map()
-  for (const gateway of gateways.value.filter(hasPosition)) {
+  for (const gateway of showGateways.value ? gateways.value.filter(hasPosition) : []) {
     const key = gateway.latitude + ',' + gateway.longitude
     const site = sites.get(key) || []
     site.push(gateway)
@@ -239,7 +269,7 @@ function drawSegment(node, points, first, last) {
   const coordinates = (smooth ? medianTrack(calibrated) : calibrated)
     .map(({ lat, lng }) => L.latLng(lat, lng))
   if (coordinates.length > 1) {
-    const path = roundedPath(coordinates)
+    const path = smooth && coordinates.length < 1500 ? roundedPath(coordinates) : coordinates
     const options = { interactive: false, smoothFactor: .1, lineJoin: 'round' }
     if (amap) amap.line(path, node.color)
     else {
@@ -247,9 +277,11 @@ function drawSegment(node, points, first, last) {
       L.polyline(path, { ...options, color: node.color, weight: 3 }).addTo(features)
     }
   }
+  const stride = Math.max(1, Math.ceil(points.length / 120))
   const projected = coordinates.map(coordinate => L.CRS.EPSG3857.latLngToPoint(coordinate, 0))
   let angle
   for (const [index, point] of points.entries()) {
+    if (index % stride && point !== last) continue
     const current = projected[index]
     const next = projected[index + 1]
     if (next && !next.equals(current)) {
@@ -336,12 +368,19 @@ watch(basemap, setBasemap)
 watch(() => nodes.value.map(node => node.id).join(','), (ids, previous) => {
   const current = ids ? ids.split(',') : []
   const known = previous ? previous.split(',') : []
-  selectedIds.value = current.filter(id => selectedIds.value.includes(id) || (!props.initialDeviceId && !known.includes(id)))
+  selectedIds.value = known.length ? current.filter(id => selectedIds.value.includes(id)) : initialSelection()
 })
 watch([tracks, gatewayLocations], () => draw())
 watch(gatewayNamesKey, () => draw(false))
-watch(trackMode, () => draw(false))
+watch([trackMode, showGateways], () => draw(false))
+watch(() => props.refreshKey, queueLoad)
+watch(expanded, async () => {
+  await nextTick()
+  map?.invalidateSize()
+  amap?.resize()
+})
 onMounted(async () => {
+  window.addEventListener('keydown', closeExpanded)
   queueLoad()
   const signal = mapLifecycle.signal
   const gatewayRequest = fetch('/api/map/gateways', { signal }).then(async response => {
@@ -367,14 +406,19 @@ onMounted(async () => {
   if (!amap) {
     map = L.map(mapElement.value, { preferCanvas: true }).setView([35, 105], 4)
     features = L.featureGroup().addTo(map)
-    observer = new ResizeObserver(() => map?.invalidateSize())
-    observer.observe(mapElement.value)
   }
+  observer = new ResizeObserver(() => {
+    map?.invalidateSize()
+    amap?.resize()
+  })
+  observer.observe(mapElement.value)
+  mapReady.value = true
   setBasemap()
   draw()
   await gatewayRequest
 })
 onUnmounted(() => {
+  window.removeEventListener('keydown', closeExpanded)
   mapLifecycle.abort()
   revision++
   clearTimeout(timer)
@@ -388,21 +432,23 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <section class="history map-panel">
-    <header class="section-head"><div><h2>网关地图与节点轨迹</h2><p>北京时间</p></div>
+  <section class="history map-panel" :class="{ 'filters-visible': showFilters }">
+    <header class="section-head"><div><h2>空间分布</h2><p>北京时间</p></div>
+      <button class="filter-switch" :aria-expanded="showFilters" @click="showFilters = !showFilters"><SlidersHorizontal/>{{ showFilters ? '收起筛选' : '节点与时间' }}</button>
       <span class="fix-label">{{ fixCount }} 个定位点 · {{ rows.length }} 条上报</span>
     </header>
     <div class="map-layout">
     <aside class="map-filters" aria-label="地图筛选">
     <fieldset class="track-nodes">
       <legend>轨迹节点 · 已选 {{ selectedIds.length }}/{{ nodes.length }}</legend>
+      <button v-if="selectedIds.length" class="text-action clear-nodes" @click="selectedIds = []">清空</button>
       <input v-model="nodeSearch" class="track-search" type="search"
         placeholder="搜索名称、DevEUI 或端口" aria-label="搜索轨迹节点">
       <div v-if="matchingNodes.length" class="track-node-list" tabindex="0" aria-label="轨迹节点列表">
       <label v-for="node in matchingNodes" :key="node.id">
         <input v-model="selectedIds" type="checkbox" :value="node.id">
         <span class="track-color" :style="{ backgroundColor: node.color }" aria-hidden="true"></span>
-        <span>{{ node.name }}<template v-if="node.port"> · {{ node.port }}</template></span>
+        <span :title="node.name + ' · ' + node.id.toUpperCase()">{{ node.name }}<template v-if="node.port"> · {{ node.port }}</template></span>
       </label>
       </div>
       <p v-else class="empty">没有匹配的节点。</p>
@@ -426,28 +472,43 @@ onUnmounted(() => {
       </div>
       <div v-if="interval" class="range-labels"><span>{{ displayTime(interval[0]) }}</span><span>{{ displayTime(interval[1]) }}</span></div>
     </div>
+    <label class="gateway-toggle"><input type="checkbox" v-model="showGateways"> 显示网关</label>
     <div class="map-summary" aria-label="网关位置状态">
       <span v-for="gateway in gateways" :key="gateway.id" class="gateway-label" :class="{ located: hasPosition(gateway) }">{{ gateway.name }} · {{ hasPosition(gateway) ? '已标记' : '未配置坐标' }}</span>
     </div>
     </aside>
-    <div class="map-stage">
+    <div class="map-stage" :class="{ 'gis-expanded': expanded }">
     <div class="map-tools">
     <div class="map-basemap" role="group" aria-label="底图图层">
-      <button type="button" :aria-pressed="basemap === 'street'" @click="basemap = 'street'">街道地图</button>
-      <button type="button" :aria-pressed="basemap === 'satellite'" @click="basemap = 'satellite'">卫星影像</button>
+      <button type="button" :aria-pressed="basemap === 'street'" @click="basemap = 'street'"><MapIcon/>街道地图</button>
+      <button type="button" :aria-pressed="basemap === 'satellite'" @click="basemap = 'satellite'"><Satellite/>卫星影像</button>
     </div>
     <div class="map-basemap" role="group" aria-label="轨迹显示方式">
-      <button type="button" :aria-pressed="trackMode === 'smooth'" @click="trackMode = 'smooth'">平滑轨迹</button>
-      <button type="button" :aria-pressed="trackMode === 'raw'" @click="trackMode = 'raw'">原始轨迹</button>
+      <button type="button" :aria-pressed="trackMode === 'smooth'" @click="trackMode = 'smooth'"><Route/>平滑轨迹</button>
+      <button type="button" :aria-pressed="trackMode === 'raw'" @click="trackMode = 'raw'"><Waypoints/>原始轨迹</button>
     </div>
+    <div class="map-basemap" role="group" aria-label="地图视野">
+      <button type="button" @click="draw(true)" :disabled="!mapReady"><LocateFixed/>定位全图</button>
+      <button type="button" :aria-pressed="expanded" @click="expanded = !expanded"><Minimize2 v-if="expanded"/><Maximize2 v-else/>{{ expanded ? '退出大图' : '展开大图' }}</button>
+    </div>
+    </div>
+    <div v-if="!loading && !fixCount && latestFix" class="map-last">
+      <span>所选时段无定位 · 最近定位 {{ displayTime(latestFix) }}</span>
+      <button @click="showLatestFix">跳到最近定位</button>
     </div>
     <p v-if="basemapUnavailable || mapNotice" class="map-notice" role="status">{{ basemapUnavailable ? '底图暂时无法加载，轨迹仍可查看。' : mapNotice }}</p>
-    <div ref="mapElement" class="track-map" aria-label="网关和节点位置地图"></div>
+    <div class="map-viewport">
+      <div ref="mapElement" class="track-map" aria-label="网关和节点位置地图"></div>
+      <div v-if="loading || !mapReady" class="map-pending" role="status"><span class="loading-spinner"></span>{{ !mapReady ? '正在加载地图' : '正在读取轨迹' }}</div>
+    </div>
+    <div class="gis-legend" v-if="selectedNodes.length" aria-label="轨迹图例">
+      <button v-for="node in selectedNodes" :key="node.id" @click="emit('history', node.id)"
+        :title="'查询历史 · ' + node.name"><i :style="{ background: node.color }"></i>{{ node.name }} ↗</button>
+    </div>
     </div>
     </div>
     <p v-if="error" class="empty" role="alert">{{ error }}</p>
-    <p v-if="loading" class="empty" role="status"><span class="loading-spinner" aria-hidden="true"></span>正在读取所选时间段…</p>
-    <template v-else>
+    <template v-if="!loading">
       <p v-if="truncated" class="empty">每个节点最多展示最新 10,000 条，可缩小时间范围查看更早记录。</p>
       <p v-if="!selectedIds.length" class="empty">请选择要查看的节点。</p>
       <p v-else-if="!fixCount && (!error || rows.length)" class="empty">{{ rows.length ? '此时段的上报没有有效 GPS 坐标，仍可查看下方传感器数据。' : '所选时间段暂无节点上报。' }}</p>

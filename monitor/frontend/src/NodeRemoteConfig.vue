@@ -87,9 +87,9 @@ onUnmounted(() => { active = false; clearTimeout(timer) })
 </template>
 
 <style scoped>
-.remote-config { margin: 16px; padding: 14px; border: 1px solid #c7dbd6; border-radius: 10px; background: #f5faf8; }
+.remote-config { display:grid;gap:10px;overflow-wrap:anywhere; }
 header { display: flex; justify-content: space-between; gap: 12px; align-items: center; }
 h3 { margin: 0; }
 .device-form { padding: 12px 0 0; margin: 0; }
-.device-form input { width: 160px; max-width: 100%; }
+.device-form input { width: 100%; max-width: 100%; }
 </style>

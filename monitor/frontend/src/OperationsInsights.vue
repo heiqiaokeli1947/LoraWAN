@@ -1,7 +1,8 @@
 <script setup>
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 
-const { gateways } = defineProps({ gateways: { type: Array, required: true } })
+const emit = defineEmits(['history'])
+const { gateways, alertsOnly, refreshKey } = defineProps({ alertsOnly: Boolean, refreshKey: Number, gateways: { type: Array, required: true } })
 const source = ref('storage')
 const picked = ref(null)
 const metric = ref('database')
@@ -75,6 +76,11 @@ function changeRange() {
   if (!validGrains.value.some(([step]) => step === minutes.value)) minutes.value = validGrains.value[0][0]
 }
 
+const chartPanel = ref(null)
+const chartWidth = ref(800)
+const chartObserver = new ResizeObserver(entries => {
+  chartWidth.value = Math.max(280, Math.min(1200, entries[0].contentRect.width - 24))
+})
 const plot = computed(() => {
   const data = trend.value
   if (!data) return null
@@ -95,7 +101,9 @@ const plot = computed(() => {
   const start = focusSamples.value ? first : data.start
   const end = focusSamples.value ? last + data.step : data.end
   const slots = (end - start) / data.step
-  const x = time => 82 + (time - start) / (end - start) * 694
+  const left = chartWidth.value < 550 ? 59 : 82
+  const right = chartWidth.value - 13
+  const x = time => left + (time - start) / (end - start) * (right - left)
   const y = value => 207 - (value - min) / (max - min) * 171
   const series = data.series.map(device => {
     const segments = []
@@ -106,8 +114,9 @@ const plot = computed(() => {
     }
     return { ...device, segments, byTime: new Map(device.points.map(point => [point.time, point])) }
   })
-  const marks = [...new Set([start, start + Math.round(slots / 2) * data.step, end])]
-  return { series, start, end, slots, step: data.step, first, last, x, y, marks, ticks: [max, (min + max) / 2, min] }
+  const marks = chartWidth.value < 480 ? [start, end] :
+    [...new Set([start, start + Math.round(slots / 2) * data.step, end])]
+  return { series, left, right, start, end, slots, step: data.step, first, last, x, y, marks, ticks: [max, (min + max) / 2, min] }
 })
 
 const time = computed(() => plot.value
@@ -121,9 +130,9 @@ function hover(event) {
   const matrix = graph.getScreenCTM()
   if (!matrix) return
   const { x } = new DOMPoint(event.clientX, event.clientY).matrixTransform(matrix.inverse())
-  const fraction = (x - 82) / 694
+  const fraction = (x - plot.value.left) / (plot.value.right - plot.value.left)
   selected.value = fraction >= 0 && fraction <= 1
-    ? Math.min(plot.value.slots - 1, Math.floor(fraction * plot.value.slots)) : null
+    ? Math.min(plot.value.slots - 1, Math.round(fraction * plot.value.slots)) : null
 }
 
 let trendRequest
@@ -141,12 +150,13 @@ async function get(url, request) {
 }
 
 async function loadTrend() {
+  if (alertsOnly) return
   trendRequest?.abort()
   const request = new AbortController()
   trendRequest = request
   const devices = sources.value
   trendBusy.value = devices.length > 0
-  if (!devices.length) return
+  if (!devices.length) { trend.value = null; return }
   const query = new URLSearchParams({ metric: metric.value, hours: hours.value, minutes: minutes.value })
   try {
     const fetchSeries = async (device, windowEnd) => {
@@ -215,12 +225,21 @@ watch([source, metric, hours, minutes, () => sources.value.map(device => device.
   loadTrend()
 })
 watch(focusSamples, () => { selected.value = null })
+function refreshInsights() {
+  if (document.hidden) return
+  if (alertsOnly) loadAlerts()
+  else loadTrend()
+}
+watch(() => refreshKey, refreshInsights)
 onMounted(() => {
-  loadTrend()
-  loadAlerts()
-  timer = setInterval(() => { loadTrend(); loadAlerts() }, 30_000)
+  if (chartPanel.value) chartObserver.observe(chartPanel.value)
+  refreshInsights()
+  document.addEventListener('visibilitychange', refreshInsights)
+  timer = setInterval(refreshInsights, 30_000)
 })
 onUnmounted(() => {
+  document.removeEventListener('visibilitychange', refreshInsights)
+  chartObserver.disconnect()
   clearInterval(timer)
   trendRequest?.abort()
   alertRequest?.abort()
@@ -228,16 +247,19 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <article class="node insight">
+  <article v-if="alertsOnly" class="node insight alarms">
     <header>
-      <h2>告警中心</h2>
+      <h2>告警记录</h2>
       <div class="alert-toggles">
         <button type="button" :aria-pressed="!showResolved" @click="showResolved = false">当前</button>
         <button type="button" :aria-pressed="showResolved" @click="showResolved = true">已恢复</button>
       </div>
     </header>
-    <p v-if="alerts?.summary">严重 {{ alerts.summary.critical }} · 警告 {{ alerts.summary.warning }} ·
-      涉及 {{ alerts.summary.sources }} 个告警来源</p>
+    <div v-if="alerts?.summary" class="alert-totals">
+      <button @click="showResolved = false; alertLevel = 'CRITICAL'">当前严重 <strong>{{ alerts.summary.critical }}</strong></button>
+      <button @click="showResolved = false; alertLevel = 'WARNING'">当前警告 <strong>{{ alerts.summary.warning }}</strong></button>
+      <button @click="showResolved = false; alertLevel = ''; alertType = ''; alertSearch = ''; filterAlerts()">涉及来源 <strong>{{ alerts.summary.sources }}</strong></button>
+    </div>
     <form class="trend-filters" @submit.prevent="filterAlerts">
       <label>设备或来源 <input v-model="alertSearch" type="search" placeholder="名称或设备标识"></label>
       <label>级别 <select v-model="alertLevel"><option value="">全部</option>
@@ -259,6 +281,7 @@ onUnmounted(() => {
       <li v-for="alert in group" :key="alert.id">
         <span class="alert-level" :class="alert.level.toLowerCase()">{{ alert.level === 'CRITICAL' ? '严重' : '警告' }}</span>
         <div><strong>{{ alert.title }}</strong><small>{{ alert.source }}</small></div>
+        <button v-if="alert.key.endsWith(':device')" class="text-action" @click="emit('history', alert.key.split(':')[0])">查看数据</button>
         <small>{{ alert.resolvedAt ? '恢复于 ' + clock(alert.resolvedAt) : '开始于 ' + clock(alert.startedAt) }}</small>
       </li>
         </ul>
@@ -277,7 +300,7 @@ onUnmounted(() => {
     </details>
   </article>
 
-  <article class="node insight">
+  <article v-else ref="chartPanel" class="node insight">
     <header>
       <h2>指标趋势</h2>
       <span class="chart-key">折线为均值 · 竖线为最小值至最大值</span>
@@ -317,12 +340,12 @@ onUnmounted(() => {
         <span>有样本时段 {{ clock(plot.first) }} 至 {{ clock(plot.last + plot.step) }}（北京时间）</span>
         <label><input v-model="focusSamples" type="checkbox" /> 仅查看有样本时段</label>
       </div>
-      <svg viewBox="0 0 800 242" role="img" :aria-label="activeMetric[1] + '趋势图'" @pointermove="hover" @pointerleave="selected = null">
+      <svg :viewBox="'0 0 ' + chartWidth + ' 242'" role="img" :aria-label="activeMetric[1] + '趋势图'" @pointerdown="hover" @pointermove="hover" @pointerleave="$event.pointerType === 'mouse' && (selected = null)">
         <g v-for="tick in plot.ticks" :key="tick" class="chart-axis">
-          <line x1="82" x2="776" :y1="plot.y(tick)" :y2="plot.y(tick)" />
-          <text x="74" :y="plot.y(tick) + 4" text-anchor="end">{{ scaled(tick) }}</text>
+          <line :x1="plot.left" :x2="plot.right" :y1="plot.y(tick)" :y2="plot.y(tick)" />
+          <text :x="plot.left - 7" :y="plot.y(tick) + 4" text-anchor="end">{{ scaled(tick) }}</text>
         </g>
-        <text x="82" y="23" class="chart-axis">{{ activeMetric[2] }}</text>
+        <text :x="plot.left" y="23" class="chart-axis">{{ activeMetric[2] }}</text>
         <text v-for="(mark, index) in plot.marks" :key="mark" :x="plot.x(mark)" y="231"
           :text-anchor="index === 0 ? 'start' : index === plot.marks.length - 1 ? 'end' : 'middle'" class="chart-axis">{{ clock(mark) }}</text>
         <line v-if="time !== undefined" :x1="plot.x(time)" :x2="plot.x(time)" y1="36" y2="207" class="chart-cursor" />
@@ -375,8 +398,8 @@ summary { cursor: pointer; }
 select { min-width: 0; padding: 7px; border: 1px solid #c4d9d6; border-radius: 7px; background: #f4f9f8; color: #173a41; font: inherit; }
 .chart-wrap { background: #f4f9f8; border: 1px solid #dbe9e5; border-radius: 9px; margin-top: 12px; padding: 6px; }
 .chart-coverage { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 4px 12px; margin: 4px 9px; font-size: .85rem; color: #425b68; }
-svg { width: 100%; display: block; }
-.chart-axis { font-size: 13px; fill: #425b68; }
+svg { width: 100%; display: block; touch-action:pan-y; }
+.chart-axis { font-size: 12px; fill: #425b68; }
 .chart-axis line { stroke: #cddfda; }
 .chart-legend { display: flex; flex-wrap: wrap; gap: 5px 16px; border: 1px solid #dbe9e5; border-radius: 8px; margin: 12px 0 0; }
 .chart-legend legend { font-size: .84rem; color: #425b68; }

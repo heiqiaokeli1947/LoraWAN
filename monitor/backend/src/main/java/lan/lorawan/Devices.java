@@ -40,16 +40,24 @@ public class Devices {
                 (row, index) -> new Telemetry.Device(row.getString(1), row.getString(2), row.getString(3)));
     }
 
+    // An exact range keeps (device, recorded_at DESC) as the ordering index.
+    // A plain equality lets PostgreSQL scan the global time index backwards
+    // for each offline device, scanning the same recent samples repeatedly.
+    static final String LAST_SEEN_SQL = """
+            (SELECT t.recorded_at FROM readings t
+             WHERE t.device BETWEEN d.dev_eui AND d.dev_eui
+             ORDER BY t.device, t.recorded_at DESC LIMIT 1)
+            """;
+
     @GetMapping
     public List<DeviceStatus> statuses() {
         return database.query("""
                 SELECT d.dev_eui, d.name, d.port,
-                    (SELECT r.recorded_at FROM readings r WHERE r.device = d.dev_eui
-                     ORDER BY r.recorded_at DESC LIMIT 1) AS last_seen,
+                    %s AS last_seen,
                     (SELECT r.metrics FROM readings r WHERE r.device = d.dev_eui AND r.fport IN (5,22)
                      ORDER BY COALESCE(r.sampled_at, r.recorded_at) DESC, r.id DESC LIMIT 1) AS environment_metrics
                 FROM devices d ORDER BY d.name, d.dev_eui
-                """, (row, index) -> new DeviceStatus(row.getString(1), row.getString(2),
+                """.formatted(LAST_SEEN_SQL), (row, index) -> new DeviceStatus(row.getString(1), row.getString(2),
                 row.getString(3), row.getObject(4, OffsetDateTime.class), deviceType(row.getString(5))));
     }
 
