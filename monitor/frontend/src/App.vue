@@ -19,14 +19,40 @@ const pages = [
   { id: 'operations', title: '运维监控', short: '运维', icon: Server },
   { id: 'alerts', title: '告警中心', short: '告警', icon: Bell }
 ]
-const modes = [
-  { id: 'auto', label: '自动适配', icon: PanelsTopLeft },
-  { id: 'phone', label: '手机模式', icon: Smartphone },
-  { id: 'desktop', label: '电脑模式', icon: Monitor }
-]
-const mode = ref(localStorage.getItem('monitor-layout') || 'auto')
-const currentMode = computed(() => modes.find(item => item.id === mode.value) || modes[0])
-const compact = ref(localStorage.getItem('compact-nav') === 'true')
+const modes = {
+  auto: { label: '自动适配', icon: PanelsTopLeft },
+  phone: { label: '手机模式', icon: Smartphone },
+  desktop: { label: '电脑模式', icon: Monitor }
+}
+function preference(key) {
+  try { return localStorage.getItem(key) } catch { return null }
+}
+function remember(key, value) {
+  try { localStorage.setItem(key, value) } catch { /* Storage is optional in private browsers. */ }
+}
+function viewport() {
+  const width = document.documentElement.clientWidth
+  // The short screen edge stays stable in landscape and when the keyboard opens.
+  const shortEdge = Math.min(screen.width, screen.height)
+  const touch = navigator.maxTouchPoints > 0 || matchMedia('(pointer: coarse)').matches
+  return { width, phone: width <= 760 || (touch && shortEdge > 0 && shortEdge <= 540) }
+}
+const display = ref(viewport())
+const savedMode = preference('monitor-layout')
+// A desktop preference from an earlier visit must not force a wide page on a phone.
+const mode = ref(savedMode === 'phone' || (savedMode === 'desktop' && !display.value.phone) ? savedMode : 'auto')
+const phone = computed(() => mode.value === 'phone' || (mode.value === 'auto' && display.value.phone))
+const currentMode = computed(() => phone.value ? modes.phone : modes.desktop)
+const compact = ref(preference('compact-nav') === 'true')
+const layoutClasses = computed(() => ({
+  compact: compact.value,
+  'layout-phone': phone.value,
+  'phone-preview': mode.value === 'phone' && !display.value.phone,
+  'layout-desktop': mode.value === 'desktop',
+  'narrow-nav': phone.value || display.value.width <= 1099,
+  stacked: phone.value || (mode.value === 'auto' && display.value.width <= 940)
+}))
+function updateDisplay() { display.value = viewport() }
 const menu = ref(null)
 const route = ref(location.hash)
 const view = computed(() => pages.find(p => p.id === route.value.slice(1).split('/')[0]) || pages[0])
@@ -55,12 +81,12 @@ function updateRoute() {
 }
 function setMode(id) {
   mode.value = id
-  localStorage.setItem('monitor-layout', id)
+  remember('monitor-layout', id)
   menu.value.open = false
 }
 function toggleNav() {
   compact.value = !compact.value
-  localStorage.setItem('compact-nav', compact.value)
+  remember('compact-nav', compact.value)
 }
 function closeMenu(event) {
   if (menu.value && !menu.value.contains(event.target)) menu.value.open = false
@@ -115,12 +141,16 @@ watch(view, page => {
 onMounted(() => {
   document.title = view.value.title + ' · 果园监测'
   window.addEventListener('hashchange', updateRoute)
+  window.addEventListener('resize', updateDisplay)
+  window.addEventListener('pageshow', updateDisplay)
   document.addEventListener('visibilitychange', resume)
   document.addEventListener('click', closeMenu)
   refresh()
 })
 onUnmounted(() => {
   window.removeEventListener('hashchange', updateRoute)
+  window.removeEventListener('resize', updateDisplay)
+  window.removeEventListener('pageshow', updateDisplay)
   document.removeEventListener('visibilitychange', resume)
   document.removeEventListener('click', closeMenu)
   clearTimeout(timer)
@@ -129,7 +159,7 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <div class="workspace" :class="['layout-' + mode, { compact }]">
+  <div class="workspace" :class="layoutClasses">
     <aside class="rail">
       <a class="identity" href="#live" aria-label="果园监测首页">
         <span class="logo"><Sprout :size="26" :stroke-width="2.3"/></span>
@@ -164,10 +194,11 @@ onUnmounted(() => {
           <button v-if="['live','map','operations','alerts'].includes(view.id)" class="icon-button" title="刷新当前数据"
             aria-label="刷新当前数据" :disabled="refreshing" @click="refresh(true)"><RefreshCw :class="{ spin: refreshing }"/></button>
           <details class="mode-menu" ref="menu" @keydown.esc="menu.open = false">
-            <summary aria-label="显示模式" title="显示模式"><component :is="currentMode.icon"/><ChevronDown :size="14"/></summary>
+            <summary aria-label="显示模式" :title="currentMode.label"><component :is="currentMode.icon"/><ChevronDown :size="14"/></summary>
             <div>
-              <button v-for="item in modes" :key="item.id" @click="setMode(item.id)" :aria-pressed="mode === item.id">
-                <component :is="item.icon"/>{{ item.label }}<Check v-if="mode === item.id"/>
+              <small>当前为{{ currentMode.label }}</small>
+              <button v-for="(item, id) in modes" :key="id" @click="setMode(id)" :aria-pressed="mode === id">
+                <component :is="item.icon"/>{{ item.label }}<Check v-if="mode === id"/>
               </button>
             </div>
           </details>

@@ -138,5 +138,4 @@ onUnmounted(() => { mounted = false; clearTimeout(timer); request?.abort() })
 .ops-gateways { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 340px), 1fr)); gap: 14px; }
 .ops-radio { margin-top: 14px; }
 .ops-radio p { margin: 5px 0; }
-:global(.layout-phone) .ops-gateways { grid-template-columns: 1fr; }
 </style>

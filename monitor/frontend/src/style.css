@@ -57,8 +57,8 @@ input:focus-visible,select:focus-visible { border-color:var(--accent); outline:2
 @keyframes spin {to {transform:rotate(360deg)}}
 @keyframes fade-in {from {opacity:.55; transform:translateY(4px)}}
 @keyframes slide-in {from {transform:translateX(30px); opacity:.5}}
-.workspace.layout-phone { max-width:480px; margin:auto }
-.workspace.layout-phone .rail { max-width:480px; margin:auto }
+.workspace.phone-preview { max-width:480px; margin:auto }
+.workspace.phone-preview .rail { max-width:480px; margin:auto }
 .workspace.layout-desktop { min-width:1050px }
 .workspace { container:shell / inline-size; --nav-width:208px; --gap:18px; min-height:100vh }
 .workspace.compact { --nav-width:74px }
@@ -110,9 +110,22 @@ input:focus-visible,select:focus-visible { border-color:var(--accent); outline:2
 .mode-menu summary::-webkit-details-marker {display:none}
 .mode-menu summary svg:last-child {width:14px}
 .mode-menu>div {position:absolute;z-index:1001;right:0;top:calc(100% + 8px);width:158px;background:white;border:1px solid var(--edge);box-shadow:0 8px 26px #102e2d25;border-radius:12px;padding:6px}
+.mode-menu small {display:block;padding:5px 10px 8px}
 .mode-menu button {width:100%;justify-content:start;border:0;padding:10px}
 .mode-menu button[aria-pressed=true] {background:#e6f6f0;color:var(--accent)}
 .mode-menu button svg:nth-child(2) {margin-left:auto;width:15px}
+/* Keep the mode switch reachable even when the user requests the full desktop table. */
+@media (max-width:1049px) {
+  .layout-desktop .workspace-head {
+    position:sticky;left:var(--nav-width);z-index:40;
+    width:calc(100vw - var(--nav-width));padding-inline:12px
+  }
+  .layout-desktop .updated {display:none}
+}
+@media (max-width:480px) {
+  .layout-desktop .connection {display:none}
+  .layout-desktop .workspace-head h1 {font-size:1.15rem}
+}
 .page-body {padding:clamp(16px,1.8vw,28px) clamp(16px,2.2vw,38px) 38px;min-width:0}
 .panel,.node,.history,.workspace .query-panel,.kpi {
   background:white;border:1px solid var(--edge);box-shadow:var(--shadow);
@@ -231,58 +244,64 @@ dialog::backdrop {background:#09232c64;backdrop-filter:blur(2px)}
   .kpi .lucide {width:32px;height:32px;right:12px;top:12px;padding:7px}
   .kpi strong {font-size:1.9rem}
 }
-@container shell (max-width:1099px) {
-  .workspace main,.workspace .rail {--nav-width:72px}
-  .rail {padding-inline:9px}
-  .rail :is(.brand-text,.wide-label,.radio-info div,.rail-bottom button,.nav-group) {display:none}
-  .rail nav a,.rail .identity,.rail .radio-info {justify-content:center}
-  .rail nav a {position:relative;flex-direction:column;gap:4px;padding:10px 0}
-  .rail .short-label {display:block;font-size:.76rem}
-  .rail .nav-badge {display:block;position:absolute;top:0;right:0;font-size:.68rem;padding:0 4px;line-height:17px}
+
+.workspace:where(.narrow-nav) main,.workspace:where(.narrow-nav) .rail {--nav-width:72px}
+:where(.narrow-nav) .rail {padding-inline:9px}
+:where(.narrow-nav) .rail :is(.brand-text,.wide-label,.radio-info div,.rail-bottom button,.nav-group) {display:none}
+:where(.narrow-nav) .rail nav a,:where(.narrow-nav) .rail .identity,:where(.narrow-nav) .rail .radio-info {justify-content:center}
+:where(.narrow-nav) .rail nav a {position:relative;flex-direction:column;gap:4px;padding:10px 0}
+:where(.narrow-nav) .rail .short-label {display:block;font-size:.76rem}
+:where(.narrow-nav) .rail .nav-badge {display:block;position:absolute;top:0;right:0;font-size:.68rem;padding:0 4px;line-height:17px}
+
+:where(.stacked) .overview-grid {grid-template-columns:1fr}
+:where(.stacked) .updated {display:none}
+:where(.stacked) .kpi .lucide {position:static;width:22px;height:22px;padding:3px;border-radius:6px;margin-right:5px}
+:where(.stacked) .kpi>span {font-size:.86rem}
+:where(.stacked) .kpi>small {font-size:.75rem}
+:where(.stacked) .kpi {padding:13px}
+
+.workspace:where(.layout-phone) main {--nav-width:0px;--gap:12px}
+.workspace:where(.layout-phone) .rail {
+  width:100%;inset:auto 0 0;z-index:800;overflow:visible;
+  padding:5px max(5px,env(safe-area-inset-right)) calc(5px + env(safe-area-inset-bottom)) max(5px,env(safe-area-inset-left));
+  background:white;color:#546773;border-top:1px solid var(--edge)
 }
-@container shell (max-width:940px) {
-  .overview-grid {grid-template-columns:1fr}
-  .updated {display:none}
-  .kpi .lucide {position:static;width:22px;height:22px;padding:3px;border-radius:6px;margin-right:5px}
-  .kpi>span {font-size:.86rem}
-  .kpi>small {font-size:.75rem}
-  .kpi {padding:13px}
+:where(.layout-phone) .rail .identity,:where(.layout-phone) .rail-bottom {display:none}
+:where(.layout-phone) .rail nav {display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:2px}
+.workspace:where(.layout-phone) .rail nav a:hover {color:var(--accent)}
+.workspace:where(.layout-phone) .rail nav a {padding:7px 0;gap:3px}
+.workspace:where(.layout-phone) .rail nav a[aria-current] {color:#007c5c;background:#e5f6ef}
+:where(.layout-phone) .rail .nav-badge {color:white;background:#c95238}
+:where(.layout-phone) .workspace-head {min-height:60px;padding:12px 14px}
+:where(.layout-phone) .workspace-head h1 {font-size:1.2rem}
+:where(.layout-phone) .head-actions {gap:6px}
+:where(.layout-phone) .connection {font-size:.76rem;margin-right:4px}
+:where(.layout-phone) .head-actions .icon-button,:where(.layout-phone) .mode-menu summary {padding:6px}
+:where(.layout-phone) .page-body {padding:12px 12px calc(90px + env(safe-area-inset-bottom))}
+:where(.layout-phone) main {padding-inline:env(safe-area-inset-left) env(safe-area-inset-right)}
+:where(.layout-phone) .kpis {grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+:where(.layout-phone) .kpi {gap:2px}
+:where(.layout-phone) .kpi strong {font-size:1.7rem}
+:where(.layout-phone) .panel-title,:where(.layout-phone) .section-head {padding:15px}
+:where(.layout-phone) .panel-title h2,:where(.layout-phone) .section-head h2 {font-size:1rem}
+:where(.layout-phone) .segments button {padding:5px 7px;font-size:.76rem}
+:where(.layout-phone) .chart-caption {margin:2px 14px 4px;font-size:.74rem}
+:where(.layout-phone) .traffic-plot {margin:0 8px 10px}
+:where(.layout-phone) .traffic .panel-title {gap:6px}
+:where(.layout-phone) .table-tools {width:100%;gap:7px}
+:where(.layout-phone) .table-tools .search-box {width:100%}
+:where(.layout-phone) .search-box input[type=search] {width:100%}
+:where(.layout-phone) .table-tools .select-box {flex:1}
+:where(.layout-phone) .table-tools select {width:100%;font-size:.82rem}
+:where(.layout-phone) .gateway-list {padding-inline:14px}
+:where(.layout-phone) .gateway-item {gap:8px}
+:where(.layout-phone) .radio-value {display:none}
+:where(.layout-phone) .drawer-content {padding:0 10px 18px}
+:where(.layout-phone) .drawer-head {margin-inline:-10px}
+@media (min-width:700px) and (orientation:landscape) {
+  .layout-phone:not(.phone-preview) .kpis {grid-template-columns:repeat(4,minmax(0,1fr))}
 }
-@container shell (max-width:760px) {
-  .workspace main {--nav-width:0px;--gap:12px}
-  .workspace .rail {width:100%;inset:auto 0 0;z-index:800;padding:5px 5px calc(5px + env(safe-area-inset-bottom));background:white;color:#546773;border-top:1px solid var(--edge);overflow:visible}
-  .rail .identity,.rail-bottom {display:none}
-  .rail nav {display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:2px}
-  .workspace .rail nav a:hover {color:var(--accent)}
-  .workspace .rail nav a {padding:7px 0;gap:3px}
-  .workspace .rail nav a[aria-current] {color:#007c5c;background:#e5f6ef}
-  .rail .nav-badge {color:white;background:#c95238}
-  .workspace-head {min-height:60px;padding:12px 14px}
-  .workspace-head h1 {font-size:1.2rem}
-  .head-actions {gap:6px}
-  .connection {font-size:.76rem;margin-right:4px}
-  .head-actions .icon-button,.mode-menu summary {padding:6px}
-  .page-body {padding:12px 12px calc(90px + env(safe-area-inset-bottom))}
-  .kpis {grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
-  .kpi {gap:2px}
-  .kpi strong {font-size:1.7rem}
-  .panel-title,.section-head {padding:15px}
-  .panel-title h2,.section-head h2 {font-size:1rem}
-  .segments button {padding:5px 7px;font-size:.76rem}
-  .chart-caption {margin:2px 14px 4px;font-size:.74rem}
-  .traffic-plot {margin:0 8px 10px}
-  .traffic .panel-title {gap:6px}
-  .table-tools {width:100%;gap:7px}
-  .table-tools .search-box {width:100%}
-  .search-box input[type=search] {width:100%}
-  .table-tools .select-box {flex:1}
-  .table-tools select {width:100%;font-size:.82rem}
-  .gateway-list {padding-inline:14px}
-  .gateway-item {gap:8px}
-  .radio-value {display:none}
-  .drawer-content {padding:0 10px 18px}
-  .drawer-head {margin-inline:-10px}
-}
+
 @container shell (max-width:380px) {
   .mode-menu summary svg:last-child {display:none}
   .connection {font-size:.7rem}
