@@ -16,6 +16,12 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.Optional;
+import java.nio.charset.StandardCharsets;
+import org.eclipse.paho.client.mqttv3.MqttCallback;
+import org.eclipse.paho.client.mqttv3.MqttMessage;
+import org.eclipse.paho.client.mqttv3.IMqttDeliveryToken;
+import org.springframework.core.env.Environment;
 import java.nio.ByteBuffer;
 import java.time.Instant;
 import java.util.concurrent.ConcurrentHashMap;
@@ -53,17 +59,29 @@ public class Telemetry {
     private final ConcurrentHashMap<String, ConcurrentSkipListSet<Long>> sampleAcks = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, Instant> lastClock = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, ClockReference> clockReferences = new ConcurrentHashMap<>();
+    private final IngressJournal journal;
+    private final ArchiveReader archive;
+    private final boolean web;
+    private final String heartbeat;
+    private final ConcurrentHashMap<String, String> receipts = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, Operations.RadioSample> recentRadio = new ConcurrentHashMap<>();
     private volatile boolean subscribed;
 
-    public Telemetry(JdbcTemplate database, Devices devices, ObjectMapper json,
+    public Telemetry(JdbcTemplate database, Devices devices, ObjectMapper json, Environment environment,
+                     Optional<IngressJournal> inbox, Optional<ArchiveReader> history,
                      @Value("${monitor.broker}") String broker,
                      @Value("${monitor.application}") String application,
                      GatewayDirectory gatewayDirectory, Operations operations, RemoteNodeConfig remoteConfig,
                      @Value("${spring.datasource.url}") String databaseUrl) throws Exception {
         this.database = database;
+        journal = inbox.orElse(null);
+        archive = history.orElse(null);
+        web = environment.matchesProfiles("web");
+        if (web && journal != null) throw new IllegalStateException("Choose web or collector, never both");
+        heartbeat = "monitor/collector/" + application + "/status";
         // Keep time-window and latest-sample lookups indexed even when a device
         // mixes timestamped backlog, live packets and legacy untimed packets.
-        if (databaseUrl.startsWith("jdbc:postgresql:")) {
+        if (journal == null && databaseUrl.startsWith("jdbc:postgresql:")) {
             database.execute("""
                     CREATE INDEX IF NOT EXISTS readings_effective_time
                     ON readings(device, (COALESCE(sampled_at, recorded_at)) DESC, id DESC)
@@ -75,13 +93,22 @@ public class Telemetry {
         }
         this.devices = devices;
         this.json = json;
-        mqtt = new MqttClient(broker, "sensor-monitor-" + UUID.randomUUID(), new MemoryPersistence());
+        String client = journal == null ? "sensor-monitor-" + UUID.randomUUID() : "orchard-collector-" + application;
+        mqtt = new MqttClient(broker, client, new MemoryPersistence());
         topic = "application/" + application + "/device/+/event/up";
         this.gatewayDirectory = gatewayDirectory;
         this.operations = operations;
         this.remoteConfig = remoteConfig;
         this.application = application;
         mqtt.setTimeToWait(5000);
+        // Persistent sessions can deliver queued messages before subscribe() returns.
+        mqtt.setCallback(new MqttCallback() {
+            public void connectionLost(Throwable cause) { subscribed = false; }
+            public void deliveryComplete(IMqttDeliveryToken token) {}
+            public void messageArrived(String name, MqttMessage message) throws Exception {
+                receive(name, message.getPayload());
+            }
+        });
     }
 
     @Scheduled(fixedDelay = 5000)
@@ -93,69 +120,174 @@ public class Telemetry {
                 var options = new MqttConnectOptions();
                 options.setConnectionTimeout(4);
                 options.setKeepAliveInterval(15);
+                options.setCleanSession(journal == null);
+                if (journal != null) options.setWill(heartbeat, new byte[0], 1, true);
                 mqtt.connect(options);
             }
-            mqtt.subscribe(topic, 1, (name, message) -> ingest(name, message.getPayload()));
-            mqtt.subscribe(Operations.HOST_TOPIC, 1, (name, message) -> operations.host(name, message.getPayload()));
+            if (!web) mqtt.subscribe(topic, 1);
+            if (journal != null) mqtt.subscribe("monitor/gateway/+/archive", 1);
+            else mqtt.subscribe(Operations.HOST_TOPIC, 1);
+            if (web) {
+                mqtt.subscribe(heartbeat, 1);
+                mqtt.subscribe("monitor/gateway/+/radio", 1);
+            }
             subscribed = true;
         } catch (Exception error) {
             LOG.warn("MQTT connection or subscription unavailable: {}", error.getMessage());
         }
     }
 
-    void ingest(String topic, byte[] payload) {
-        try {
-            String eui = topic.split("/")[3].toLowerCase(java.util.Locale.ROOT);
-            if (!Devices.validId(eui)) return;
-            JsonNode event = json.readTree(payload);
-            int port = event.path("fPort").asInt(-1);
-            if (port == RemoteNodeConfig.PORT) {
-                remoteConfig.receive(eui, Base64.getDecoder().decode(event.path("data").asText()));
-                return;
+    private void receive(String name, byte[] body) throws Exception {
+        if (name.equals(heartbeat)) operations.collector(body);
+        else if (name.endsWith("/host")) operations.host(name, body);
+        else if (name.endsWith("/radio")) operations.radioMessage(name, body);
+        else if (journal != null) {
+            if (name.endsWith("/archive")) {
+                String gateway = name.split("/")[2];
+                String ack = archive.accept(gateway, body, journal);
+                if (ack != null) receipts.put(gateway, ack);
+            } else if (name.startsWith("application/")) {
+                journal.append(name, body, System.currentTimeMillis());
             }
-            if ((port != 22 && !Rak5205.supportsPort(port)) || !event.path("fCnt").canConvertToInt()) return;
-            String data = event.path("data").asText();
-            byte[] bytes = Base64.getDecoder().decode(data);
-            var sample = port == 22 ? Rak5205.decodeSample(bytes) : null;
-            var metrics = sample == null ? Rak5205.decode(port, bytes) : sample.metrics();
-            if (metrics.isEmpty()) return;
-            devices.discover(eui);
-            int frame = event.path("fCnt").asInt();
-            String address = event.path("devAddr").asText("");
-            String digest = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes));
-            String key = sample == null ? eui + ":" + address + ":" + frame + ":" + digest
-                    : eui + ":sample:" + sample.sequence();
-            var gateways = new ArrayList<Gateway>();
-            for (JsonNode rx : event.path("rxInfo")) {
-                gateways.add(new Gateway(rx.path("gatewayID").asText(),
-                        number(rx.path("rssi")), number(rx.path("loRaSNR"))));
-            }
-            var received = OffsetDateTime.now(ZoneOffset.UTC);
-            var reportedTime = sample == null ? metrics.get("gpsTime") : sample.time();
-            OffsetDateTime sampled = reportedTime != null && reportedTime.longValue() >= 1704067200L
-                    && reportedTime.longValue() <= received.toEpochSecond() + 60
-                    ? Instant.ofEpochSecond(reportedTime.longValue()).atOffset(ZoneOffset.UTC) : null;
+        } else if (!web) {
             try {
-                database.update("""
-                        INSERT INTO readings(event_key, device, recorded_at, frame, metrics, gateways, gps_fix, fport, sampled_at, sample_seq)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                        """, key, eui, received, frame, json.writeValueAsString(metrics), json.writeValueAsString(gateways),
-                        metrics.containsKey("latitude"), port, sampled, sample == null ? null : sample.sequence());
-            } catch (DuplicateKeyException ignored) {
-                if (sample != null && sampled != null) {
-                    database.update("UPDATE readings SET sampled_at = ? WHERE event_key = ? AND sampled_at IS NULL", sampled, key);
-                }
+                ingest(name.split("/")[3], json.readTree(body), Instant.now(), false);
+            } catch (Exception error) {
+                LOG.warn("Could not store a sensor uplink: {}", error.toString());
             }
-            if (sample != null) {
-                if (sample.live()) clockReferences.put(eui, new ClockReference(sample.sequence(), received.toEpochSecond(), sample.time() == 0));
-                sampleAcks.computeIfAbsent(eui, ignored -> new ConcurrentSkipListSet<>()).add(sample.sequence());
-            }
-            gateways.forEach(gateway -> operations.radio(eui, received.toInstant(),
-                    new Gateway(decodeGatewayId(gateway.id()), gateway.rssi(), gateway.snr())));
-        } catch (Exception error) {
-            LOG.warn("Could not store a sensor uplink: {}", error.toString());
         }
     }
+
+    @Scheduled(fixedDelay = 500)
+    void drain() {
+        if (journal == null) return;
+        for (var entry : journal.ready()) {
+            try {
+                if (entry.topic().startsWith("application/")) {
+                    ingest(entry.topic().split("/")[3], json.readTree(entry.body()),
+                            Instant.ofEpochMilli(entry.received()), false);
+                } else {
+                    var rx = archive.recover(entry.topic(), json.readTree(entry.body()));
+                    if (rx == null) journal.stored(true, false);
+                    else ingest(rx.device(), rx.event(), rx.received(), true);
+                }
+                journal.complete(entry);
+            } catch (Exception error) {
+                boolean reject = error instanceof IllegalArgumentException || error instanceof java.nio.BufferUnderflowException
+                        || error instanceof com.fasterxml.jackson.core.JsonProcessingException
+                        || (error instanceof ArchiveReader.MissingSession && entry.attempts() >= 8);
+                journal.fail(entry, error.getClass().getSimpleName(), reject);
+                if (reject || entry.attempts() == 0) LOG.warn("Inbox record {} {}: {}", entry.id(),
+                        reject ? "quarantined" : "will retry", error.getClass().getSimpleName());
+                if (error instanceof org.springframework.dao.DataAccessException || error instanceof SQLException) break;
+            }
+        }
+    }
+
+    @Scheduled(fixedDelay = 250)
+    void acknowledgeArchives() throws Exception {
+        if (journal == null || !connected()) return;
+        for (var receipt : receipts.entrySet()) {
+            mqtt.publish("monitor/gateway/" + receipt.getKey() + "/receipt",
+                    receipt.getValue().getBytes(StandardCharsets.US_ASCII), 1, true);
+            receipts.remove(receipt.getKey(), receipt.getValue());
+        }
+    }
+
+    @Scheduled(fixedDelay = 5000)
+    void reportCollector() throws Exception {
+        if (journal == null || !connected()) return;
+        mqtt.publish(heartbeat, json.writeValueAsBytes(journal.status()), 1, true);
+        for (var radio : recentRadio.entrySet()) {
+            mqtt.publish("monitor/gateway/" + radio.getKey() + "/radio", json.writeValueAsBytes(radio.getValue()), 1, true);
+            recentRadio.remove(radio.getKey(), radio.getValue());
+        }
+    }
+
+    private void ingest(String id, JsonNode event, Instant instant, boolean history) throws Exception {
+        String eui = id.toLowerCase(java.util.Locale.ROOT);
+        if (!Devices.validId(eui)) throw new IllegalArgumentException("Invalid device");
+        int port = event.path("fPort").asInt(-1);
+        if (port == RemoteNodeConfig.PORT) {
+            remoteConfig.receive(eui, Base64.getDecoder().decode(event.path("data").asText()));
+            return;
+        }
+        if ((port != 22 && !Rak5205.supportsPort(port)) || !event.path("fCnt").canConvertToInt()) return;
+        String data = event.path("data").asText();
+        byte[] bytes = Base64.getDecoder().decode(data);
+        var sample = port == 22 ? Rak5205.decodeSample(bytes) : null;
+        var metrics = sample == null ? Rak5205.decode(port, bytes) : sample.metrics();
+        if (metrics.isEmpty()) return;
+        devices.discover(eui);
+        int frame = event.path("fCnt").asInt();
+        String address = event.path("devAddr").asText("");
+        String digest = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes));
+        String key = sample == null ? eui + ":" + address + ":" + frame + ":" + digest
+                : eui + ":sample:" + sample.sequence();
+        var gateways = new ArrayList<Gateway>();
+        for (JsonNode rx : event.path("rxInfo")) {
+            gateways.add(new Gateway(rx.path("gatewayID").asText(),
+                    number(rx.path("rssi")), number(rx.path("loRaSNR"))));
+        }
+        var received = instant.atOffset(ZoneOffset.UTC);
+        var reportedTime = sample == null ? metrics.get("gpsTime") : sample.time();
+        OffsetDateTime sampled = reportedTime != null && reportedTime.longValue() >= 1704067200L
+                && reportedTime.longValue() <= received.toEpochSecond() + 60
+                ? Instant.ofEpochSecond(reportedTime.longValue()).atOffset(ZoneOffset.UTC) : null;
+        // Both paths use the same unique key. Only a committed insert or confirmed
+        // duplicate can release a sample ACK or retire a journal entry.
+        boolean inserted;
+        try {
+            inserted = database.update("""
+                    INSERT INTO readings(event_key, device, recorded_at, frame, metrics, gateways, gps_fix, fport, sampled_at, sample_seq)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """ + (journal != null ? " ON CONFLICT(event_key) DO NOTHING" : ""),
+                    key, eui, received, frame, json.writeValueAsString(metrics), json.writeValueAsString(gateways),
+                    metrics.containsKey("latitude"), port, sampled, sample == null ? null : sample.sequence()) == 1;
+        } catch (DuplicateKeyException duplicate) {
+            if (journal != null) throw duplicate;
+            inserted = false;
+        }
+        if (!inserted) {
+            if (sample != null && sampled != null)
+                database.update("UPDATE readings SET sampled_at=? WHERE event_key=? AND sampled_at IS NULL", sampled, key);
+            if (journal != null) mergeReception(key, frame, received, gateways);
+        }
+        if (journal != null) journal.stored(history, inserted);
+        if (history) return;
+        if (sample != null) {
+            if (sample.live()) clockReferences.put(eui, new ClockReference(sample.sequence(), received.toEpochSecond(), sample.time() == 0));
+            sampleAcks.computeIfAbsent(eui, ignored -> new ConcurrentSkipListSet<>()).add(sample.sequence());
+        }
+        for (var gateway : gateways) {
+            String gatewayId = decodeGatewayId(gateway.id());
+            if (!Devices.validId(gatewayId)) continue;
+            if (journal != null) recentRadio.put(gatewayId, new Operations.RadioSample(instant, eui, gateway.rssi(), gateway.snr()));
+            else operations.radio(eui, instant, new Gateway(gatewayId, gateway.rssi(), gateway.snr()));
+        }
+    }
+
+    private void mergeReception(String key, int frame, OffsetDateTime time, List<Gateway> gateways) throws Exception {
+        var matches = database.query("SELECT gateways,recorded_at FROM readings WHERE event_key=? AND frame=?",
+                (r, i) -> new Reception(r.getString(1), r.getObject(2, OffsetDateTime.class)), key, frame);
+        if (matches.isEmpty()) return; // A node retransmission with another frame counter.
+        var previous = matches.get(0);
+        var merged = new LinkedHashMap<String, Gateway>();
+        for (var g : decodeGatewayIds(parse(previous.gateways()))) merged.put(g.id(), g);
+        int size = merged.size();
+        for (var g : gateways) {
+            String id = decodeGatewayId(g.id());
+            merged.putIfAbsent(id, new Gateway(id, g.rssi(), g.snr()));
+        }
+        // Keep cursor timestamps stable for on-time copies. Correct a broker or
+        // database outage only when it actually delayed the original receipt.
+        if (size != merged.size() || time.plusSeconds(2).isBefore(previous.time())) {
+            database.update("UPDATE readings SET gateways=?,recorded_at=LEAST(recorded_at,?) WHERE event_key=?",
+                    json.writeValueAsString(merged.values()), time.plusSeconds(2).isBefore(previous.time()) ? time : previous.time(), key);
+        }
+    }
+
+    private record Reception(String gateways, OffsetDateTime time) {}
 
     private static Double number(JsonNode value) {
         return value.isNumber() ? value.asDouble() : null;
@@ -212,7 +344,7 @@ public class Telemetry {
             return new Sensor(device, groupLegacy(readings), latest,
                     positions.stream().findFirst().orElse(null), firmware);
         }).toList();
-        return new Dashboard(mqtt.isConnected() && subscribed, sensors, gatewayDirectory.names());
+        return new Dashboard(connected(), sensors, gatewayDirectory.names());
     }
 
     private List<Reading> recentReadings(String device, int limit) {
@@ -241,7 +373,7 @@ public class Telemetry {
     }
 
     boolean connected() {
-        return mqtt.isConnected() && subscribed;
+        return mqtt.isConnected() && subscribed && (!web || operations.collectorOnline());
     }
 
     void sendConfig(String device, byte[] payload) throws Exception {
@@ -421,7 +553,10 @@ public class Telemetry {
 
     @PreDestroy
     void close() throws Exception {
-        if (mqtt.isConnected()) mqtt.disconnect();
+        if (mqtt.isConnected()) {
+            if (journal != null) mqtt.publish(heartbeat, new byte[0], 1, true);
+            mqtt.disconnect();
+        }
         mqtt.close();
     }
 

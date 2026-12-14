@@ -1,0 +1,10 @@
+[Unit]
+Description=Local Semtech uplink receiver
+Before=ttn-gateway.service
+
+[Socket]
+ListenDatagram=127.0.0.1:1702
+ReceiveBuffer=1M
+
+[Install]
+WantedBy=sockets.target

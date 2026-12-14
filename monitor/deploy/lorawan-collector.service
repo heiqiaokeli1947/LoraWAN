@@ -1,0 +1,26 @@
+[Unit]
+Description=LoRaWAN durable sensor collector
+After=network.target mosquitto.service postgresql.service
+Wants=mosquitto.service
+
+[Service]
+DynamicUser=yes
+StateDirectory=lorawan-collector
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/lorawan-collector
+Environment=MONITOR_INBOX=/var/lib/lorawan-collector
+Environment=SPRING_PROFILES_ACTIVE=collector
+EnvironmentFile=/etc/default/lorawan-monitor
+EnvironmentFile=/etc/default/lorawan-collector
+ExecStart=/opt/lorawan-monitor/java/bin/java -Xms32m -Xmx160m -jar /opt/lorawan-monitor/collector.jar
+Restart=always
+SuccessExitStatus=143
+RestartSec=5
+TimeoutStopSec=45
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

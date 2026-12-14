@@ -29,15 +29,43 @@ class Operations {
     private final ConcurrentHashMap<String, HostSample> hosts = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, RadioSample> radios = new ConcurrentHashMap<>();
     private volatile Storage storage;
+    private volatile IngressJournal.Status collector;
+    private final boolean worker;
 
     Operations(JdbcTemplate database, GatewayDirectory directory, ObjectMapper json,
+               org.springframework.core.env.Environment environment,
                @Value("${spring.datasource.url}") String url,
                @Value("${MONITOR_STORAGE_PATH:.}") String diskPath) {
         this.database = database;
+        worker = environment.matchesProfiles("collector");
         this.directory = directory;
         this.json = json;
         this.diskPath = Path.of(diskPath);
         postgres = url.startsWith("jdbc:postgresql:");
+    }
+
+    void collector(byte[] payload) {
+        try {
+            collector = payload.length == 0 ? null : json.readValue(payload, IngressJournal.Status.class);
+        } catch (Exception invalid) {
+            LOG.warn("Invalid collector status");
+        }
+    }
+
+    boolean collectorOnline() {
+        var sample = collector;
+        return sample != null && sample.time() != null && sample.time().isAfter(Instant.now().minusSeconds(30))
+                && sample.time().isBefore(Instant.now().plusSeconds(30));
+    }
+
+    void radioMessage(String topic, byte[] payload) {
+        try {
+            var sample = json.readValue(payload, RadioSample.class);
+            if (sample.time() != null && Devices.validId(sample.device()))
+                radio(sample.device(), sample.time(), new Telemetry.Gateway(topic.split("/")[2], sample.rssi(), sample.snr()));
+        } catch (Exception invalid) {
+            LOG.debug("Invalid radio status");
+        }
     }
 
     void host(String topic, byte[] payload) {
@@ -62,6 +90,7 @@ class Operations {
 
     @Scheduled(fixedDelay = 30_000)
     void refreshStorage() {
+        if (worker) return;
         var now = OffsetDateTime.now(ZoneOffset.UTC);
         Long databaseBytes = null;
         Long readingsBytes = null;
@@ -102,14 +131,15 @@ class Operations {
             return new GatewayStatus(location.id(), location.name(), host != null
                     && host.time().isAfter(now.minusSeconds(90)), host, radios.get(location.id()));
         }).toList();
-        return new Overview(now, storage, gateways);
+        return new Overview(now, storage, gateways, collector, collectorOnline());
     }
 
     record Storage(Instant time, long total, long hour, long day, Long databaseBytes, Long readingsBytes,
                    Long diskTotal, Long diskUsed, Long diskFree) {}
     record HostSample(Instant time, Double cpu, Long memoryTotal, Long memoryAvailable, Long diskTotal,
-                      Long diskUsed, Long diskFree, Long uptime, JsonNode network) {}
+                      Long diskUsed, Long diskFree, Long uptime, JsonNode network, JsonNode spool) {}
     record RadioSample(Instant time, String device, Double rssi, Double snr) {}
     record GatewayStatus(String id, String name, boolean online, HostSample host, RadioSample radio) {}
-    record Overview(Instant time, Storage storage, java.util.List<GatewayStatus> gateways) {}
+    record Overview(Instant time, Storage storage, java.util.List<GatewayStatus> gateways,
+                    IngressJournal.Status collector, boolean collectorOnline) {}
 }

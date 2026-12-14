@@ -15,6 +15,7 @@ import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 
+@org.springframework.context.annotation.Profile("!collector")
 @RestController
 class OperationsAlerts {
     private static final String COLUMNS = "id, rule_key, source, title, severity, started_at, changed_at, resolved_at";
@@ -43,7 +44,13 @@ class OperationsAlerts {
         var now = overview.time();
         var rules = new LinkedHashMap<String, Rule>();
         boolean brokerOnline = telemetry.connected();
-        rules.put("broker", new Rule("监控服务", "MQTT 数据源中断", brokerOnline ? Level.OK : Level.CRITICAL, 2));
+        rules.put("broker", new Rule("监控服务", "MQTT 或采集服务中断", brokerOnline ? Level.OK : Level.CRITICAL, 2));
+        var queue = overview.collector();
+        if (queue != null && overview.collectorOnline()) {
+            check(rules, "inbox-delay", "采集服务", "采集队列积压",
+                    queue.oldest() == null ? 0.0 : (now.toEpochMilli()-queue.oldest())/1000.0, 60, 300, 2);
+            check(rules, "inbox-invalid", "采集服务", "存在隔离报文", (double)queue.rejected(), 1, 100, 2);
+        }
         long storageAge = age(now, overview.storage() == null ? started : overview.storage().time());
         check(rules, "storage-stale", "监控服务", "数据库统计未刷新", (double) storageAge, 90, 180, 1);
         if (overview.storage() != null && storageAge < 90) {
@@ -59,6 +66,20 @@ class OperationsAlerts {
                         (double) age(now, host == null ? started : host.time()), 90, 180, 1);
             }
             if (!gateway.online()) continue;
+            var spool = host.spool();
+            if (spool != null && !spool.isNull()) {
+                check(rules, prefix + "spool-stale", gateway.name(), "上行缓存进程异常",
+                        (double)(now.getEpochSecond()-spool.path("time").asLong()), 90, 180, 1);
+                check(rules, prefix + "spool-age", gateway.name(), "网关缓存等待补传",
+                        spool.path("oldest").isNumber() ? (now.toEpochMilli()-spool.get("oldest").asLong())/1000.0 : 0.0,
+                        120, 600, 2);
+                check(rules, prefix + "spool-fill", gateway.name(), "上行缓存容量不足",
+                        spool.path("pending").asDouble()*100 / Math.max(1, spool.path("capacity").asDouble()), 70, 90, 1);
+                if (spool.has("lastPush")) check(rules, prefix + "forwarder", gateway.name(), "转发器无上行或统计包",
+                        (double)(now.getEpochSecond() - spool.path("lastPush").asLong()), 120, 240, 2);
+                check(rules, prefix + "spool-errors", gateway.name(), "上行副本写入异常",
+                        spool.path("errors").asDouble(), 1, 5, 1);
+            }
             check(rules, prefix + "cpu", gateway.name(), "CPU 使用率过高", host.cpu(), 80, 95, 3);
             check(rules, prefix + "memory", gateway.name(), "内存使用率过高", OperationsHistory.memory(host), 80, 90, 3);
             check(rules, prefix + "disk", gateway.name(), "根分区空间不足",

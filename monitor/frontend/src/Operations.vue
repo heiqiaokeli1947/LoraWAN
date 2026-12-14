@@ -24,6 +24,8 @@ const bytes = value => {
 const unit = (value, suffix) => value == null ? '—' : `${value} ${suffix}`
 const rate = value => value == null ? '—' : bytes(value) + '/s'
 const usedMemory = host => host.memoryTotal - host.memoryAvailable
+const spoolOnline = host => host?.spool && Math.abs(new Date(host.time).getTime()/1000 - host.spool.time) < 90
+const oldestAge = (oldest, time) => oldest ? Math.max(0, Math.round((new Date(time).getTime() - oldest) / 1000)) + ' 秒' : '—'
 
 let timer
 let request
@@ -59,6 +61,25 @@ onUnmounted(() => { mounted = false; clearTimeout(timer); request?.abort() })
     <p v-if="failed" class="notice" role="status">运维数据暂时无法刷新。已显示的数据来自上次成功读取。</p>
     <p v-else-if="!overview" class="notice" role="status"><span class="loading-spinner" aria-hidden="true"></span>正在读取运维数据…</p>
     <template v-if="overview">
+      <article class="node ops-panel">
+        <header class="ops-head">
+          <h2>采集与补传</h2>
+          <span class="status" :class="{ present: !failed && overview.collectorOnline }">
+            {{ failed ? '状态未知' : overview.collectorOnline ? '采集服务在线' : '未收到采集心跳' }}
+          </span>
+        </header>
+        <template v-if="overview.collector">
+          <dl class="ops-stats">
+            <div><dt>待入库 / 容量</dt><dd>{{ count.format(overview.collector.pending) }} / {{ count.format(overview.collector.capacity) }}</dd></div>
+            <div><dt>最早等待</dt><dd>{{ oldestAge(overview.collector.oldest, overview.collector.time) }}</dd></div>
+            <div><dt>重试中 / 已隔离</dt><dd :class="{ danger: overview.collector.rejected }">{{ overview.collector.retrying }} / {{ overview.collector.rejected }}</dd></div>
+            <div><dt>已入库</dt><dd>{{ count.format(overview.collector.written) }}</dd></div>
+            <div><dt>其中历史补入</dt><dd>{{ count.format(overview.collector.restored) }}</dd></div>
+            <div><dt>已去重</dt><dd>{{ count.format(overview.collector.duplicates) }}</dd></div>
+          </dl>
+          <small>入库、补入和去重从本次采集服务启动起统计。上次入库 {{ timestamp(overview.collector.lastWrite) }}</small>
+        </template>
+      </article>
       <OperationsInsights :gateways="overview.gateways" :refresh-key="refreshKey" />
       <article class="node ops-panel">
         <header class="ops-head">
@@ -94,6 +115,13 @@ onUnmounted(() => { mounted = false; clearTimeout(timer); request?.abort() })
               <div><dt>内存已用 / 总量</dt><dd>{{ bytes(usedMemory(gateway.host)) }} / {{ bytes(gateway.host.memoryTotal) }}</dd></div>
               <div><dt>根分区已用 / 总量</dt><dd>{{ bytes(gateway.host.diskUsed) }} / {{ bytes(gateway.host.diskTotal) }}</dd></div>
               <div><dt>根分区可用</dt><dd>{{ bytes(gateway.host.diskFree) }}</dd></div>
+              <template v-if="spoolOnline(gateway.host)">
+                <div><dt>待确认副本 / 容量</dt><dd>{{ count.format(gateway.host.spool.pending) }} / {{ count.format(gateway.host.spool.capacity) }}</dd></div>
+                <div><dt>最早等待</dt><dd>{{ oldestAge(gateway.host.spool.oldest, gateway.host.time) }}</dd></div>
+                <div><dt>主机已确认副本</dt><dd>{{ count.format(gateway.host.spool.forwarded) }}</dd></div>
+                <div><dt>溢出 / 写入异常</dt><dd :class="{ danger: gateway.host.spool.dropped || gateway.host.spool.errors }">{{ gateway.host.spool.dropped }} / {{ gateway.host.spool.errors }}</dd></div>
+              </template>
+              <div v-else><dt>本地缓存</dt><dd>{{ gateway.host.spool ? '心跳超时' : '暂无状态' }}</dd></div>
               <div><dt>接收 / 发送速率</dt><dd>{{ rate(gateway.host.network?.rxBytesPerSecond) }} / {{ rate(gateway.host.network?.txBytesPerSecond) }}</dd></div>
               <div><dt>接口 / IPv4</dt><dd>{{ gateway.host.network?.interface || '—' }} · {{ gateway.host.network?.addresses?.join('、') || '—' }}</dd></div>
               <div><dt>默认路由</dt><dd>{{ gateway.host.network?.router || '—' }}</dd></div>
@@ -117,8 +145,9 @@ onUnmounted(() => { mounted = false; clearTimeout(timer); request?.abort() })
     </template>
     <details class="panel flow-panel">
       <summary>系统数据流</summary>
-      <ol><li>节点采样</li><li>网关接收</li><li>ChirpStack 合并上行</li><li>MQTT 转发</li><li>监控服务解码</li><li>PostgreSQL 入库</li></ol>
-      <p>网关健康指标由采集器直接上报 MQTT。远程配置经 ChirpStack 排队，在节点上行后的接收窗口下发。</p>
+      <ol><li>节点采样</li><li>网关接收</li><li>ChirpStack 合并上行</li><li>MQTT 转发</li><li>独立采集服务落盘</li><li>PostgreSQL 入库</li></ol>
+      <p>网关另存上行副本，等待主机持久接收后清除。采集服务校验副本、补齐漏收记录并去重。正常情况下也会短暂显示待确认副本。</p>
+      <p>远程配置经 ChirpStack 排队，在节点上行后的接收窗口下发。历史补传不触发下行。</p>
     </details>
     </template>
   </section>

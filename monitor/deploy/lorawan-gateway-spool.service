@@ -1,0 +1,23 @@
+[Unit]
+Description=LoRaWAN local uplink archive
+Requires=lorawan-gateway-spool.socket
+After=lorawan-gateway-spool.socket
+
+[Service]
+DynamicUser=yes
+StateDirectory=lorawan-gateway-spool
+StateDirectoryMode=0700
+RuntimeDirectory=lorawan-gateway-spool
+Environment=HOME=/var/lib/lorawan-gateway-spool
+EnvironmentFile=/etc/default/lorawan-gateway-health
+EnvironmentFile=/etc/default/lorawan-gateway-spool
+ExecStart=/usr/bin/python3 /opt/lorawan-gateway-health/gateway-spool.py
+Restart=always
+RestartSec=2
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+
+[Install]
+WantedBy=multi-user.target

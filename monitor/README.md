@@ -33,6 +33,8 @@ Vue 3 前端与 Spring Boot API 分开开发。生产包由 Spring Boot 同时�
 
 ## 构建与运行
 
+现网使用[独立采集服务和网关持久缓存](deploy/可靠性运维.md)。在 `.203` 上，`collector.jar` 和 `monitor.jar` 使用同一构建产出的完整 JAR，分别通过 `collector` 和 `web` 配置启动。只更新网页时可单独替换完整 `monitor.jar` 并重启 Web 服务。已有独立采集服务时要保留 `web.conf`，避免两个进程同时处理节点确认。未选择配置时保持原来的单进程开发模式。
+
 需要 Node.js 22、Java 17 或更新版本，以及 Maven 3.9。先构建前端，再打包后端。
 
 ```shell

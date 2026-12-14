@@ -10,6 +10,7 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 
+@org.springframework.context.annotation.Profile("!collector")
 @Component
 class Retention {
     private static final Logger LOG = LoggerFactory.getLogger(Retention.class);

@@ -91,6 +91,11 @@ def main():
               "memoryAvailable": int(mem["MemAvailable"].split()[0]) * 1024,
               "uptime": int(float(Path("/proc/uptime").read_text().split()[0])),
               "network": net, **disk_fields("/")}
+    try:
+        sample["spool"] = json.loads(Path("/run/lorawan-gateway-spool/status.json").read_text())
+    except (OSError, ValueError):
+        if Path("/etc/default/lorawan-gateway-spool").exists():
+            sample["spool"] = {"time": 0}
     subprocess.run(["mosquitto_pub", "-h", os.environ["GATEWAY_HEALTH_BROKER"], "-q", "1", "-r",
                     "-t", "monitor/gateway/{}/host".format(gateway), "-s"],
                    input=json.dumps(sample), text=True, check=True, timeout=8)

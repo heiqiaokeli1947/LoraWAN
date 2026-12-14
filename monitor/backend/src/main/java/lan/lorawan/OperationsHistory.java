@@ -10,6 +10,7 @@ import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.server.ResponseStatusException;
 
+@org.springframework.context.annotation.Profile("!collector")
 @RestController
 class OperationsHistory {
     private static final Map<String, String> HOST_METRICS = Map.of(
