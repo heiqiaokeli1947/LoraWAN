@@ -125,6 +125,7 @@ public class Telemetry {
                 mqtt.connect(options);
             }
             if (!web) mqtt.subscribe(topic, 1);
+            if (journal == null) mqtt.subscribe("application/" + application + "/device/+/event/join", 1);
             if (journal != null) mqtt.subscribe("monitor/gateway/+/archive", 1);
             else mqtt.subscribe(Operations.HOST_TOPIC, 1);
             if (web) {
@@ -138,7 +139,9 @@ public class Telemetry {
     }
 
     private void receive(String name, byte[] body) throws Exception {
-        if (name.equals(heartbeat)) operations.collector(body);
+        if (name.endsWith("/event/join")) {
+            remoteConfig.joined(name.split("/")[3].toLowerCase(java.util.Locale.ROOT), System.currentTimeMillis());
+        } else if (name.equals(heartbeat)) operations.collector(body);
         else if (name.endsWith("/host")) operations.host(name, body);
         else if (name.endsWith("/radio")) operations.radioMessage(name, body);
         else if (journal != null) {
@@ -374,6 +377,11 @@ public class Telemetry {
 
     boolean connected() {
         return mqtt.isConnected() && subscribed && (!web || operations.collectorOnline());
+    }
+
+    @Scheduled(fixedDelay = 1000)
+    void retryConfig() {
+        if (journal == null) remoteConfig.retryDue(this);
     }
 
     void sendConfig(String device, byte[] payload) throws Exception {

@@ -14,11 +14,12 @@ const checking = ref(true)
 let timer
 let active = true
 const pending = computed(() => ['pending', 'delivery_unknown'].includes(state.value?.state))
-const locked = computed(() => busy.value || checking.value || pending.value || !state.value)
+const locked = computed(() => busy.value || checking.value || pending.value || state.value?.state === 'timeout' || !state.value)
 const gpsKnown = computed(() => typeof state.value?.gpsEnabled === 'boolean')
 const gpsStatus = computed(() => {
   if (pending.value && state.value.requestedGpsEnabled != null)
     return state.value.requestedGpsEnabled ? '等待开启回执' : '等待关闭回执'
+  if (state.value?.state === 'timeout') return '状态待核实'
   if (gpsKnown.value) return state.value.gpsEnabled ? '按需定位' : '已关闭'
   return state.value?.intervalSeconds != null ? '未返回开关状态' : '待查询'
 })
@@ -27,6 +28,8 @@ const labels = {
   applied: '节点已确认实际配置',
   rejected: '节点拒绝参数，已回报当前配置',
   storage_error: '节点保存失败',
+  mismatch: '节点回读值与下发目标不一致，请核对后再设置',
+  timeout: '自动查询已结束，仍未收到回执。请检查节点并重新查询。',
   pending: '等待节点回执',
   delivery_unknown: 'MQTT 投递状态未知，等待节点回执'
 }
@@ -41,14 +44,14 @@ async function request(command) {
   }
   const previous = state.value?.state
   state.value = await response.json()
-  if (!previous || (!pending.value && (command || ['pending', 'delivery_unknown'].includes(previous)))) {
+  if (!previous || (!pending.value && (command || ['pending', 'delivery_unknown', 'timeout'].includes(previous)))) {
     interval.value = state.value.intervalSeconds
     gps.value = state.value.gpsSeconds
   }
 }
 async function poll() {
   try {
-    if (!busy.value && (!state.value || pending.value)) {
+    if (!busy.value && (!state.value || pending.value || state.value.state === 'timeout')) {
       await request()
       error.value = ''
     }
@@ -86,7 +89,12 @@ onUnmounted(() => { active = false; clearTimeout(timer) })
     <header><h3>{{ device.name }} · 远程配置</h3><button type="button" @click="$emit('close')">关闭</button></header>
     <p role="status"><span v-if="busy || checking || pending" class="loading-spinner" aria-hidden="true"></span>
       {{ busy ? '正在提交指令…' : checking ? '正在读取状态…' : (labels[state?.state] ?? '等待重新读取状态') }}</p>
-    <p v-if="pending">{{ state.canRequery ? '尚未收到回执，可重新查询实际配置。' : '等待下一次上报后的接收窗口，关闭此窗口不影响下发。' }}</p>
+    <p v-if="pending">
+      {{ state.retryCount ? '已自动查询 ' + state.retryCount + ' / 3 次。' : '等待节点下次上报。' }}
+      <template v-if="state.retryAt">{{ state.retryCount >= 3 ? '等待至' : '未收到回执将于' }} {{ new Date(state.retryAt).toLocaleTimeString('zh-CN', { hour12: false }) }}{{ state.retryCount >= 3 ? '。' : ' 自动查询。' }}</template>
+      <span v-if="state.retryCount < 3">重新入网后优先查询。</span>关闭窗口不影响处理，不重复下发设置。
+      <span v-if="state.canRequery">也可手动重新查询。</span>
+    </p>
     <p v-if="error" class="notice" role="alert">{{ error }}</p>
     <div class="gps-policy" :class="{ enabled: state?.gpsEnabled }">
       <div class="gps-heading">
@@ -94,7 +102,8 @@ onUnmounted(() => { active = false; clearTimeout(timer) })
         <strong>GPS 定位</strong><span role="status">{{ gpsStatus }}</span>
       </div>
       <template v-if="gpsKnown">
-        <p>{{ state.gpsEnabled ? '静止时定期定位，移动时加密采样。关闭可节省电量。' : 'GPS 模块已断电，移动时也不会启动。环境数据照常上报。' }}</p>
+        <p v-if="state.state === 'timeout'">上次回执仅供参考，请重新查询后再设置。</p>
+        <p v-else>{{ state.gpsEnabled ? '静止时定期定位，移动时加密采样。关闭可节省电量。' : 'GPS 模块已断电，移动时也不会启动。环境数据照常上报。' }}</p>
         <button type="button" :disabled="locked" @click="submit({ gpsEnabled: !state.gpsEnabled })">
           {{ state.gpsEnabled ? '关闭 GPS' : '开启 GPS' }}
         </button>

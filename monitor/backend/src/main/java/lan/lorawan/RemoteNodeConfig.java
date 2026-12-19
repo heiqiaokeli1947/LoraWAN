@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import java.nio.ByteBuffer;
 import java.security.SecureRandom;
 import java.util.Set;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -24,6 +25,9 @@ class RemoteNodeConfig {
             (SELECT r.metrics FROM readings r WHERE r.device = d.dev_eui
              AND r.fport IN (5, 8, 22) ORDER BY r.id DESC LIMIT 1) LIKE '%"lightStatus"%'
             """;
+    private static final int MAX_RETRIES = 3;
+    @Value("${monitor.config-retry-ms:0}")
+    private long overrideMs;
     private final SecureRandom ids = new SecureRandom();
 
     RemoteNodeConfig(JdbcTemplate database, ObjectProvider<Telemetry> telemetry) {
@@ -40,12 +44,12 @@ class RemoteNodeConfig {
     Status status(@PathVariable String device) {
         requireCapable(device);
         var records = database.query("""
-                SELECT state, requested_at, interval_seconds, gps_seconds, gps_enabled, requested_gps_enabled
+                SELECT state, requested_at, interval_seconds, gps_seconds, gps_enabled, requested_gps_enabled, retry_count, retry_at
                 FROM remote_node_config WHERE device = ?
                 """, (row, index) -> new Status(row.getString(1), row.getLong(2),
                 row.getObject(3, Integer.class), row.getObject(4, Integer.class),
-                row.getObject(5, Boolean.class), row.getObject(6, Boolean.class)), device);
-        return records.isEmpty() ? new Status("idle", 0, null, null, null, null) : records.get(0);
+                row.getObject(5, Boolean.class), row.getObject(6, Boolean.class), row.getInt(7), row.getObject(8, Long.class)), device);
+        return records.isEmpty() ? new Status("idle", 0, null, null, null, null, 0, null) : records.get(0);
     }
 
     @PostMapping("/api/devices/{device}/remote-config")
@@ -62,7 +66,8 @@ class RemoteNodeConfig {
         if (timing && (interval == null || gps == null || interval < 10 || interval > 3600 || gps < 1 || gps > 300)) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "上报周期须为 10–3600 秒，GPS 超时须为 1–300 秒");
         }
-        if (current.pending() && (timing || toggle != null || !current.canRequery())) {
+        if ((current.pending() && (!current.canRequery() || timing || toggle != null))
+                || ("timeout".equals(current.state()) && (timing || toggle != null))) {
             throw new ResponseStatusException(HttpStatus.CONFLICT, "上一条指令还未确认");
         }
         if (toggle != null && current.gpsEnabled() == null) {
@@ -72,13 +77,16 @@ class RemoteNodeConfig {
         if (!link.connected()) throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "MQTT 尚未连接");
         int id = ids.nextInt();
         long now = System.currentTimeMillis();
+        long retryAt = now + delay(current.intervalSeconds(), interval, 0);
         if (database.update("""
                 UPDATE remote_node_config SET request_id = ?, state = 'pending', requested_at = ?,
-                    requested_gps_enabled = ? WHERE device = ?
-                """, id, now, toggle, device) == 0) {
+                    requested_gps_enabled = ?, target_interval = ?, target_gps = ?, retry_count = 0, retry_at = ?
+                    WHERE device = ?
+                """, id, now, toggle, interval, gps, retryAt, device) == 0) {
             database.update("""
-                    INSERT INTO remote_node_config(device, request_id, state, requested_at) VALUES (?, ?, 'pending', ?)
-                    """, device, id, now);
+                    INSERT INTO remote_node_config(device, request_id, state, requested_at, retry_at)
+                    VALUES (?, ?, 'pending', ?, ?)
+                    """, device, id, now, retryAt);
         }
         var buffer = ByteBuffer.allocate(timing ? 10 : toggle != null ? 7 : 6);
         buffer.put((byte) 1).put((byte) (timing ? 1 : toggle != null ? 2 : 0)).putInt(id);
@@ -93,6 +101,60 @@ class RemoteNodeConfig {
                     """, device, id);
         }
         return status(device);
+    }
+
+    private long delay(Integer previous, Integer target, int retry) {
+        if (overrideMs > 0) return overrideMs;
+        int seconds = Math.max(previous == null ? 60 : previous, target == null ? 0 : target);
+        return Math.max(45_000L << retry, 2000L * seconds + 10_000L);
+    }
+
+    // On a new session ChirpStack discards queued downlinks. The MQTT callback
+    // only advances the deadline. Publishing from that callback can deadlock.
+    void joined(String device, long now) {
+        if (!Devices.validId(device)) return;
+        database.update("""
+                UPDATE remote_node_config SET retry_at = ?, last_join = ?
+                WHERE device = ? AND state IN ('pending','delivery_unknown') AND retry_count < ?
+                AND (retry_at IS NULL OR retry_at > ?) AND (last_join IS NULL OR last_join < ?)
+                """,
+                now, now, device, MAX_RETRIES, now, now - 10000);
+    }
+
+    private record Retry(String device, int id, int count, Integer previous, Integer target, long created) {}
+
+    synchronized void retryDue(Telemetry link) {
+        long now = System.currentTimeMillis();
+        var due = database.query("""
+                SELECT device, request_id, retry_count, interval_seconds, target_interval, requested_at
+                FROM remote_node_config WHERE state IN ('pending','delivery_unknown')
+                AND (retry_at <= ? OR (retry_at IS NULL AND requested_at <= ?))
+                ORDER BY requested_at LIMIT 8
+                """, (r, i) -> new Retry(r.getString(1), r.getInt(2), r.getInt(3),
+                r.getObject(4, Integer.class), r.getObject(5, Integer.class), r.getLong(6)), now, now - 120000);
+        for (var item : due) {
+            boolean done = item.count() >= MAX_RETRIES || now - item.created() >= 86_400_000L;
+            if (!done && !link.connected()) continue;
+            Long next = done ? null : now + delay(item.previous(), item.target(), item.count() + 1);
+            int changed = database.update("""
+                    UPDATE remote_node_config SET state = ?, retry_count = ?, retry_at = ?
+                    WHERE device = ? AND request_id = ? AND retry_count = ?
+                    AND state IN ('pending','delivery_unknown')
+                    """, done ? "timeout" : "pending", done ? item.count() : item.count() + 1,
+                    next, item.device(), item.id(), item.count());
+            if (done || changed != 1) continue;
+            try {
+                // Always query, including for lost writes. Retain the correlation ID
+                // so an in-flight original reply can still resolve this request.
+                link.sendConfig(item.device(), ByteBuffer.allocate(6).put((byte)1).put((byte)0)
+                        .putInt(item.id()).array());
+            } catch (Exception error) {
+                database.update("""
+                        UPDATE remote_node_config SET state = 'delivery_unknown'
+                        WHERE device = ? AND request_id = ? AND state = 'pending'
+                        """, item.device(), item.id());
+            }
+        }
     }
 
     void receive(String device, byte[] payload) {
@@ -112,11 +174,14 @@ class RemoteNodeConfig {
         int interval = Short.toUnsignedInt(buffer.getShort());
         int gps = Short.toUnsignedInt(buffer.getShort());
         database.update("""
-                UPDATE remote_node_config SET state = CASE WHEN requested_gps_enabled IS NOT NULL
-                    AND requested_gps_enabled IS DISTINCT FROM ? AND ? = 'applied' THEN 'rejected' ELSE ? END,
-                    interval_seconds = ?, gps_seconds = ?, gps_enabled = ?, requested_gps_enabled = NULL
-                WHERE device = ? AND request_id = ? AND state IN ('pending', 'delivery_unknown')
-                """, enabled, state, state, interval, gps, enabled, device, id);
+                UPDATE remote_node_config SET state = CASE WHEN ? = 'applied' AND (
+                    (requested_gps_enabled IS NOT NULL AND requested_gps_enabled IS DISTINCT FROM ?)
+                    OR (target_interval IS NOT NULL AND (target_interval <> ? OR target_gps <> ?)))
+                    THEN 'mismatch' ELSE ? END,
+                    interval_seconds = ?, gps_seconds = ?, gps_enabled = ?, requested_gps_enabled = NULL,
+                    target_interval = NULL, target_gps = NULL, retry_at = NULL
+                WHERE device = ? AND request_id = ? AND state IN ('pending', 'delivery_unknown', 'timeout')
+                """, state, enabled, interval, gps, state, interval, gps, enabled, device, id);
     }
 
     private void requireCapable(String device) {
@@ -129,17 +194,15 @@ class RemoteNodeConfig {
 
     record Request(Integer intervalSeconds, Integer gpsSeconds, JsonNode gpsEnabled) {}
     record Status(String state, long requestedAt, Integer intervalSeconds, Integer gpsSeconds,
-                  Boolean gpsEnabled, Boolean requestedGpsEnabled) {
+                  Boolean gpsEnabled, Boolean requestedGpsEnabled, int retryCount, Long retryAt) {
         boolean pending() {
             return state.equals("pending") || state.equals("delivery_unknown");
         }
 
-        // A lost Class A receipt must not permanently lock configuration. Only
-        // allow a read here, never replay a write or infer the requested state.
         @com.fasterxml.jackson.annotation.JsonProperty
         boolean canRequery() {
-            long waitMs = Math.max(120_000L, 2000L * (intervalSeconds == null ? 60 : intervalSeconds));
-            return pending() && System.currentTimeMillis() - requestedAt >= waitMs;
+            return state.equals("timeout") || pending() && System.currentTimeMillis() - requestedAt
+                    >= Math.max(120000L, 2000L * (intervalSeconds == null ? 60 : intervalSeconds));
         }
     }
 }

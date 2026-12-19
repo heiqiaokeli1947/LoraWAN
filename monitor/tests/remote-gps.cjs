@@ -44,7 +44,7 @@ async function run() {
   const app = spawn('java', ['-jar', resolve(__dirname, '../backend/target/sensor-monitor-1.0.0.jar'),
     '--server.address=127.0.0.1', '--server.port=' + port, '--spring.datasource.url=jdbc:h2:mem:gps',
     '--monitor.broker=tcp://127.0.0.1:' + mqttPort, '--monitor.application=2',
-    '--spring.profiles.active=local'],
+    '--monitor.config-retry-ms=3000', '--spring.profiles.active=local'],
     { windowsHide: true, stdio: ['ignore', 'inherit', 'inherit'] })
   let browser
   try {
@@ -105,8 +105,37 @@ async function run() {
     assert.equal((await get()).gpsEnabled, true)
     assert.equal((await post({ gpsEnabled: false, intervalSeconds: 90, gpsSeconds: 40 })).status, 400)
     assert.equal((await post({ gpsEnabled: 2 })).status, 400)
+    // Simulate a flushed command on join, including duplicate delivery.
+    await browser.close()
+    browser = null
+    assert.equal((await post({ gpsEnabled: false })).status, 200)
+    const writeId = await down('02', '00')
+    const joinedAt = Date.now()
+    for (let i = 0; i < 2; i++) broker.publish({ topic: topic + '/event/join', payload: Buffer.from('{}'), qos: 1 })
+    assert.equal(await down('00'), writeId)
+    assert.ok(Date.now() - joinedAt < 2800, 'join must precede timeout')
+    assert.equal((await get()).retryCount, 1)
+    await reply(writeId, '005a003201')
+    assert.equal((await get()).state, 'mismatch')
+    assert.equal((await post({ intervalSeconds: 120, gpsSeconds: 55 })).status, 200)
+    const timingId = await down('01', '00780037')
+    assert.equal(await down('00'), timingId)
+    await reply(timingId, '005a003201')
+    assert.equal((await get()).state, 'mismatch')
+    assert.equal((await post({})).status, 200)
+    const lost = await down('00')
+    for (let i = 1; i <= 3; i++) assert.equal(await down('00'), lost)
+    await until(async () => (await get()).state === 'timeout')
+    assert.equal((await get()).retryCount, 3)
+    assert.equal((await post({})).status, 200)
+    const fresh = await down('00')
+    up(20, Buffer.from('0100' + lost + '005a003200', 'hex'))
+    await wait(150)
+    assert.equal((await get()).state, 'pending')
+    await reply(fresh, '005a003201')
+    assert.equal((await get()).retryCount, 0)
     assert.deepEqual(errors, [])
-    console.log('PASS: legacy and extended FPort 20, stale/invalid replies, mobile and desktop toggle')
+    console.log('PASS: legacy and extended FPort 20, stale/invalid replies, mobile and desktop toggle, join, read-only retries, mismatch and timeout')
   } finally {
     if (browser) await browser.close()
     app.kill()

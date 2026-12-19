@@ -53,6 +53,12 @@ CREATE TABLE IF NOT EXISTS remote_node_config (
 ALTER TABLE remote_node_config ADD COLUMN IF NOT EXISTS gps_enabled BOOLEAN;
 ALTER TABLE remote_node_config ADD COLUMN IF NOT EXISTS requested_gps_enabled BOOLEAN;
 
+ALTER TABLE remote_node_config ADD COLUMN IF NOT EXISTS target_interval INTEGER;
+ALTER TABLE remote_node_config ADD COLUMN IF NOT EXISTS target_gps INTEGER;
+ALTER TABLE remote_node_config ADD COLUMN IF NOT EXISTS retry_count INTEGER DEFAULT 0 NOT NULL;
+ALTER TABLE remote_node_config ADD COLUMN IF NOT EXISTS retry_at BIGINT;
+ALTER TABLE remote_node_config ADD COLUMN IF NOT EXISTS last_join BIGINT;
+
 CREATE TABLE IF NOT EXISTS devices (
     dev_eui VARCHAR(16) PRIMARY KEY,
     name VARCHAR(100) NOT NULL,
