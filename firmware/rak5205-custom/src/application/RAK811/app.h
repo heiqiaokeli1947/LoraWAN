@@ -23,7 +23,7 @@
 #define FUN_VER            0           //0: standard LoRaWAN protocol 
 #endif
 #ifdef RAK5205_HDC1080
-#define BUG_VER            13
+#define BUG_VER            14
 #else
 #define BUG_VER            10
 #endif

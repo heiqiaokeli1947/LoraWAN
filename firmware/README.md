@@ -48,6 +48,14 @@ python firmware/build_rak5205.py --toolchain <ARM工具链bin目录> --output fi
 
 已验证 GNU 构建、ELF 目标、向量表和 Flash 位置约束。COM47 已通过原厂 Flash 与 EEPROM 双读备份、镜像写入及回读，以及重启后的 I²C、CN470 OTAA 和端口 5 上行测试。首刷时使用的是**旧版启动配置窗口**，通过 `at+dev_eui=…`、`at+app_eui=…`、`at+app_key=…`、`at+join_mode=otaa` 和 `at+run=1` 配置入网。
 
+## 果园版 2.1.0.14 空闲休眠
+
+用 `python firmware/build_rak5205.py --toolchain <ARM工具链bin目录> --output firmware/build/orchard-idle` 构建，运行 `python firmware/test_gps_switch.py -v` 检查 ARM 镜像。
+
+- 启动配置窗口及主循环空闲时使用 WFI 浅睡眠。保留 SysTick、串口接收和无线中断。串口 FIFO 有待处理字节或协议栈需切换状态时继续执行。原电池模式的 STOP 路径保持不变。
+- 发送后仍有 5 秒保护，等待中可浅睡眠。RX1、RX2、补传、看门狗和采样调度不变。LED 脉冲由 100 ms 缩至 15 ms，十六进制日志分块输出。
+- 比较 2.1.0.13 和 2.1.0.14 时保持供电、串口连接、GPS、周期及信号条件一致。排除启动及入网阶段，记录至少 5 个完整周期的电流积分和空闲电流，分开统计有补传和无补传的周期。浅睡眠仍保留系统节拍，不能用峰值电流推算平均节电量。
+
 ## 果园版 2.1.0.13 的累计运行时长恢复
 
 用 `python firmware/build_rak5205.py --toolchain <ARM工具链bin目录> --output firmware/build/orchard-runtime` 构建。执行 `python firmware/test_gps_switch.py -v` 测试 ARM 镜像。
@@ -90,7 +98,7 @@ FPort 20 使用大端序，示例请求 ID 为 `12345678`。直接使用 ChirpSt
 
 结果码 0 表示已确认，1 表示拒绝，2 表示存储失败。旧版回执仅有前 10 字节。新固件使用原 Flash 结构预留区最后四字节，只有 `GPS0` 禁用定位，旧配置默认开启。重复下发相同开关值不会重写 Flash。修改时先写备用分区并校验，再切换生效。关闭后仍支持 FPort 21 网络校时。地图保留历史定位。
 
-安装 `unicorn` 和 `pyelftools` 后，在项目根目录执行 `python firmware/test_gps_switch.py -v`。测试默认加载 2.1.0.13 的 ARM ELF，在模拟外围设备上检查启动、运动触发、定时器、环境帧、串口参数、掉电重读和写失败回滚。实测功耗须在相同供电、信号和采集条件下比较，记录完整定位周期的电量。
+安装 `unicorn` 和 `pyelftools` 后，在项目根目录执行 `python firmware/test_gps_switch.py -v`。测试默认加载 2.1.0.14 的 ARM ELF，在模拟外围设备上检查启动、运动触发、定时器、环境帧、串口参数、掉电重读和写失败回滚。实测功耗须在相同供电、信号和采集条件下比较，记录完整定位周期的电量。
 
 ## 果园试验版验收
 

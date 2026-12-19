@@ -10,7 +10,7 @@ from unicorn.arm_const import (UC_ARM_REG_LR, UC_ARM_REG_PC, UC_ARM_REG_R0,
                                UC_ARM_REG_R1, UC_ARM_REG_R2, UC_ARM_REG_SP)
 
 
-IMAGE = Path(os.getenv("GPS_TEST_ELF", Path(__file__).parent / "build/orchard-runtime/rak5205-lf.elf"))
+IMAGE = Path(os.getenv("GPS_TEST_ELF", Path(__file__).parent / "build/orchard-idle/rak5205-lf.elf"))
 FLASH, RAM, RETURN = 0x08000000, 0x20000000, 0x0801fff0
 QUERY = bytes.fromhex("0100 12345678")
 OFF = bytes.fromhex("0102 12345678 00")
@@ -268,6 +268,29 @@ class GpsSwitchTest(unittest.TestCase):
         n.now += 625000
         self.queue_cycle()
         self.assertEqual(self.restart(0).call("NodeRuntimeSeconds"), 905)
+
+    def test_idle_during_radio_guard_but_not_send_or_serial_backlog(self):
+        n = self.node
+        slept = []
+        def sleep(cpu, address, size, unused):
+            slept.append(1)
+            cpu.reg_write(UC_ARM_REG_PC, cpu.reg_read(UC_ARM_REG_LR))
+        addr = n.sym["HAL_PWR_EnterSLEEPMode"] & ~1
+        n.cpu.hook_add(UC_HOOK_CODE, sleep, None, addr, addr)
+        n.put("DeviceState", struct.pack("<I", 2))
+        n.call("IdleUntilInterrupt")
+        self.assertEqual(slept, [])
+        n.put("DeviceState", struct.pack("<I", 4))
+        n.put("LoraSendWait", b"\x01")
+        n.call("IdleUntilInterrupt")
+        self.assertEqual(slept, [1])
+        def buffered(cpu, address, size, unused):
+            cpu.reg_write(UC_ARM_REG_R0, 0)
+            cpu.reg_write(UC_ARM_REG_PC, cpu.reg_read(UC_ARM_REG_LR))
+        addr = n.sym["IsFifoEmpty"] & ~1
+        n.cpu.hook_add(UC_HOOK_CODE, buffered, None, addr, addr)
+        n.call("IdleUntilInterrupt")
+        self.assertEqual(slept, [1])
 
     def test_at_switch_matches_radio_config(self):
         n = self.node

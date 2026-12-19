@@ -39,6 +39,21 @@ extern void lora_cli_loop(void);
 
 extern char cli_buffer[];
 
+#ifdef RAK5205_HDC1080
+#include "fifo.h"
+
+// SLEEP keeps UART, RTC and radio IRQs live. SysTick stays enabled so
+// work posted immediately before WFI is picked up within one HAL tick.
+static __attribute__((noinline)) void IdleUntilInterrupt(void)
+{
+    if (DeviceState != DEVICE_STATE_SLEEP || !IsFifoEmpty(&Uart1.FifoRx)) return;
+    HAL_PWR_EnterSLEEPMode(PWR_MAINREGULATOR_ON, PWR_SLEEPENTRY_WFI);
+}
+#define LED_PULSE_MS 15
+#else
+#define LED_PULSE_MS 100
+#endif
+
 int main( void )
 {
     uart_config_t uart_config;
@@ -77,10 +92,10 @@ int main( void )
 		TimerSetValue(&atWaitTimer, 1000 * 30);
 		
 		TimerInit(&Led1Timer, OnLed1TimerEvent);
-		TimerSetValue(&Led1Timer, 100);
+		TimerSetValue(&Led1Timer, LED_PULSE_MS);
 
 		TimerInit(&Led2Timer, OnLed2TimerEvent);
-		TimerSetValue(&Led2Timer, 100);
+		TimerSetValue(&Led2Timer, LED_PULSE_MS);
 		
 		TimerInit(&HIWDG_Timer, HIWDG_Timer_Event);
 		TimerSetValue(&HIWDG_Timer, 20*1000);
@@ -96,7 +111,11 @@ int main( void )
 		while(1){
 			if(at_wait == false )
 				break;
-			if( 0 != getchar_loop()){
+			#ifdef RAK5205_HDC1080
+            if (IsFifoEmpty(&Uart1.FifoRx))
+                HAL_PWR_EnterSLEEPMode(PWR_MAINREGULATOR_ON, PWR_SLEEPENTRY_WFI);
+#endif
+            if( 0 != getchar_loop()){
 				break;
 			}
 		}
@@ -141,7 +160,10 @@ int main( void )
 			lora_cli_loop();				
 			BoardHIWDGRefresh();
 #ifdef TRACKERBOARD
-			LoRaWAN_loop();	
+			LoRaWAN_loop();
+#ifdef RAK5205_HDC1080
+            IdleUntilInterrupt();
+#endif
 #endif			
 	}
 }

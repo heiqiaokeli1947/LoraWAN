@@ -609,10 +609,21 @@ void rw_ReadUsrConfig(void)
 
 void dump_hex2str(uint8_t *buf , uint8_t len)
 {
-  for(uint8_t i=0; i<len; i++) {
-     e_printf("%02X", buf[i]);
+  // Keep the same UART output without a formatted transmit per byte.
+  static const char hex[] = "0123456789ABCDEF";
+  char line[65];
+  unsigned used = 0;
+  for (unsigned i = 0; i < len; ++i) {
+      line[used++] = hex[buf[i] >> 4];
+      line[used++] = hex[buf[i] & 15];
+      if (used == sizeof(line) - 1) {
+          line[used] = 0;
+          e_printf("%s", line);
+          used = 0;
+      }
   }
-   e_printf("\r\n");
+  line[used] = 0;
+  e_printf("%s\r\n", line);
 }
 
 void rw_LoadUsrConfig(void)
