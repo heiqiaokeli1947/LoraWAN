@@ -50,6 +50,8 @@ CREATE TABLE IF NOT EXISTS remote_node_config (
     interval_seconds INTEGER,
     gps_seconds INTEGER
 );
+ALTER TABLE remote_node_config ADD COLUMN IF NOT EXISTS gps_enabled BOOLEAN;
+ALTER TABLE remote_node_config ADD COLUMN IF NOT EXISTS requested_gps_enabled BOOLEAN;
 
 CREATE TABLE IF NOT EXISTS devices (
     dev_eui VARCHAR(16) PRIMARY KEY,

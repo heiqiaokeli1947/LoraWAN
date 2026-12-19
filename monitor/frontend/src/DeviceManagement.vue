@@ -1,7 +1,7 @@
 <script setup>
 import { Plus, FileUp, FileDown, RefreshCw, Search, X } from 'lucide-vue-next'
 import { shortName } from './requests'
-import { computed, defineAsyncComponent, onMounted, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, onMounted, onUnmounted, ref, watch } from 'vue'
 
 const NodeRemoteConfig = defineAsyncComponent(() => import('./NodeRemoteConfig.vue'))
 defineEmits(['history'])
@@ -56,7 +56,7 @@ async function refresh() {
     remoteDevices.value = await (await request('/remote-config')).json()
   } catch {
     remoteDevices.value = []
-    error.value = '暂时无法获取远程配置权限，请刷新重试。'
+    error.value = '暂时无法获取节点配置能力，请刷新重试。'
   }
 }
 
@@ -131,7 +131,26 @@ function exportDevices() {
   }, '正在生成 Excel…')
 }
 
-onMounted(() => run(refresh))
+let refreshTimer
+let updating = false
+onMounted(() => {
+  run(refresh)
+  refreshTimer = setInterval(async () => {
+    if (document.hidden || busy.value || modal.value?.open || updating) return
+    updating = true
+    try {
+      const [list, capable] = await Promise.all([request(), request('/remote-config')])
+      const [rows, ids] = await Promise.all([list.json(), capable.json()])
+      if (!busy.value && !modal.value?.open) {
+        devices.value = rows
+        remoteDevices.value = ids
+      }
+    } catch {
+      // Keep the last confirmed list during transient outages.
+    } finally { updating = false }
+  }, 30000)
+})
+onUnmounted(() => clearInterval(refreshTimer))
 </script>
 
 <template>

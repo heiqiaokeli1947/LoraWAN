@@ -593,9 +593,7 @@ static void MlmeConfirm( MlmeConfirm_t *MlmeConfirm )
 
 void rw_ReadUsrConfig(void)
 {
-  int ret ;
-  
-	read_partition(PARTITION_0, (char *)&g_lora_config, sizeof(g_lora_config));
+  int ret = read_partition(PARTITION_0, (char *)&g_lora_config, sizeof(g_lora_config));
 
   if (ret >= 0) {
     if ( rw_Str2Region(g_lora_config.region) == REGION_NULL) {

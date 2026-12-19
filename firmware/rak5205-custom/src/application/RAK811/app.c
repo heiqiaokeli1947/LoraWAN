@@ -201,7 +201,7 @@ static uint32_t APP_PORT_FLAG = 0;
 #define APP_PORT_SAMPLE 22
 
 #ifdef RAK5205_HDC1080
-static uint8_t config_reply[10];
+static uint8_t config_reply[11];
 static bool config_reply_pending;
 static uint8_t remote_request[10];
 static uint8_t remote_request_size;
@@ -216,6 +216,7 @@ static uint8_t gps_frame_size;
 static TimerEvent_t gps_schedule;
 static volatile bool gps_due;
 static bool gps_schedule_ready;
+static bool gps_tracking_enabled;
 static bool gps_moving;
 static bool gps_acquiring;
 static bool gps_reported;
@@ -264,6 +265,17 @@ static void ApplyRemoteConfig(const uint8_t *data, uint8_t size)
                 TimerStart(&TxNextPacketTimer);
             }
         }
+    } else if (data[1] == 2 && size == 7 && data[6] <= 1) {
+        // Independent toggle: do not rewrite the reporting or acquisition intervals.
+        if (GpsConfigEnabled(&g_lora_config) != data[6]) {
+            uint8_t previous[sizeof(g_lora_config.gps_setting)];
+            memcpy(previous, g_lora_config.gps_setting, sizeof(previous));
+            SetGpsConfig(&g_lora_config, data[6]);
+            if (write_partition(PARTITION_0, (char *)&g_lora_config, sizeof(g_lora_config)) != 0) {
+                memcpy(g_lora_config.gps_setting, previous, sizeof(previous));
+                result = 2;
+            }
+        }
     } else if (data[1] != 0 || size != 6) {
         result = 1;
     }
@@ -272,6 +284,7 @@ static void ApplyRemoteConfig(const uint8_t *data, uint8_t size)
     memcpy(config_reply + 2, data + 2, 4);
     ConfigWriteU16(config_reply + 6, g_lora_config.app_interval);
     ConfigWriteU16(config_reply + 8, g_lora_config.gps_stime);
+    config_reply[10] = GpsConfigEnabled(&g_lora_config);
     config_reply_pending = true;
 }
 #endif
@@ -660,9 +673,26 @@ static void CollectGpsFrame(void)
     gps_frame_size = length;
 }
 
+// Apply both AT and LoRaWAN changes in the main loop, never in an ISR.
+static void SyncGpsPolicy(void)
+{
+    bool enabled = gps_schedule_ready && GpsConfigEnabled(&g_lora_config);
+    if (gps_tracking_enabled == enabled) return;
+    gps_tracking_enabled = enabled;
+    if (enabled) {
+        gps_due = true;
+        return;
+    }
+    TimerStop(&gps_schedule);
+    gps_due = false;
+    gps_acquiring = gps_moving = gps_reported = false;
+    gps_frame_size = 0;
+    GpsStop();
+}
+
 static void TrackGps(bool motion)
 {
-    if (!gps_schedule_ready) return;
+    if (!gps_tracking_enabled) return;
     if (!motion && !gps_due) return;
     TimerTime_t now = TimerGetCurrentTime();
     if (motion) {
@@ -733,7 +763,10 @@ static void SendAuxiliaryFrame(void)
     reply.Req.Unconfirmed.Datarate = LORAWAN_DEFAULT_DATARATE;
     if (LoRaMacMcpsRequest(&reply) == LORAMAC_STATUS_OK) {
         if (config) config_reply_pending = false;
-        else if (history) sample_aux_due = false;
+        else if (history) {
+            SampleQueueRetrySent(ControlReadU32(sample_aux_frame + 2));
+            sample_aux_due = false;
+        }
         else gps_frame_size = 0;
         auxiliary_in_flight = true;
         NextTx = false;
@@ -1364,14 +1397,13 @@ int LoRaWAN_loop(void) {
 #ifdef RAK5205_HDC1080
 					if (!gps_schedule_ready) {
 						gps_schedule_ready = true;
-						gps_due = true;
 						LIS3DH_SetInt1Duration(2);
 					}
 					PrepareCombinedFrame();
 					APP_PORT_FLAG = 0;
 					app_port = APP_PORT_GAS;
 					sample_sent_sequence = 0;
-					sample_aux_due = SampleQueueEnabled();
+					sample_aux_due = SampleQueueBeginCycle();
 					if (sample_aux_due && QueueSensors() && SampleQueueNext(AppData, false)) {
 						AppDataSize = SAMPLE_FRAME_SIZE;
 						app_port = APP_PORT_SAMPLE;
@@ -1515,13 +1547,14 @@ int LoRaWAN_loop(void) {
 					ApplyRemoteConfig(remote_request, remote_request_size);
 					remote_request_size = 0;
 				}
+				SyncGpsPolicy();
 				SendAuxiliaryFrame();
 			}
 #endif
 			// Wake up through events
 			if( GpsIsEnable() == false && LoraSendWait == false
 #ifdef RAK5205_HDC1080
-			    && !auxiliary_in_flight
+			    && !auxiliary_in_flight && !(gps_tracking_enabled && gps_due)
 #endif
 			){
 				TimerLowPowerHandler( );
@@ -1544,6 +1577,7 @@ int LoRaWAN_loop(void) {
 		Lis3dh_IntEventClear();
 	}
 #ifdef RAK5205_HDC1080
+	SyncGpsPolicy();
 	if (!ComplianceTest.Running) TrackGps(motion);
 #endif
 #ifdef GPS_PPS

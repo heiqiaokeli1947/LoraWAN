@@ -56,6 +56,27 @@ static int handle_gps_timeout(lora_config_t *config, int argc, char *argv[], cha
     return timing_config(&config->gps_stime, 1, 300, argc, argv, in, op);
 }
 
+#ifdef RAK5205_HDC1080
+// A blank or pre-switch configuration must retain the original tracking policy.
+bool GpsConfigEnabled(const lora_config_t *config)
+{
+    return memcmp(config->gps_setting, "GPS0", 4) != 0;
+}
+
+void SetGpsConfig(lora_config_t *config, bool enabled)
+{
+    memcpy(config->gps_setting, enabled ? "GPS1" : "GPS0", 4);
+}
+
+static int handle_gps_enabled(lora_config_t *config, int argc, char *argv[], char *in, cfg_op op)
+{
+    uint32_t value = GpsConfigEnabled(config);
+    int result = timing_config(&value, 0, 1, argc, argv, in, op);
+    if (op == CFG_WRITE && result == RAK_OK) SetGpsConfig(config, value != 0);
+    return result;
+}
+#endif
+
 /** Structure for registering CONFIG commands */
 struct config_cmd {
     /** The name of the CONFIG command */
@@ -90,6 +111,9 @@ struct config_cmd config_cmds[] = {
                                        "class",                 handle_lorawan_class,               
                                        "app_interval",          handle_app_interval,
                                        "gps_stime",             handle_gps_timeout,
+#ifdef RAK5205_HDC1080
+                                       "gps_enabled",           handle_gps_enabled,
+#endif
                                        //"cnt_up",                handle_up_cnt,
                                        //"cnt_down",              handle_down_cnt,
                                   };

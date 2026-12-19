@@ -5,6 +5,7 @@
 
 void NodeRuntimeInit(bool power_on);
 bool NodeRuntimeReady(void);
+uint32_t NodeRuntimeGeneration(void);
 uint32_t NodeRuntimeSeconds(void);
 uint32_t NodeSessionSeconds(void);
 uint16_t NodeType(void);

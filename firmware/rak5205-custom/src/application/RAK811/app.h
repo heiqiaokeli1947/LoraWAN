@@ -22,7 +22,11 @@
 #ifdef TRACKERBOARD
 #define FUN_VER            0           //0: standard LoRaWAN protocol 
 #endif
-#define BUG_VER            10         //
+#ifdef RAK5205_HDC1080
+#define BUG_VER            13
+#else
+#define BUG_VER            10
+#endif
 #define TEST_VER           1  // 1 test uplink downlink
                               // 2 actility cert test
                               // 3 HSI cabrit

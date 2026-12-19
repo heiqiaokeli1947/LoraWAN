@@ -187,9 +187,15 @@ void BoardInitMcu( void )
 
     I2cInit( &I2c, I2C_SCL, I2C_SDA );
 		
- #ifdef TRACKERBOARD   
-    UartInit(&GpsUart, GPS_UART, GPS_UART_TX, GPS_UART_RX);
-    UartMcuConfig( &GpsUart, RX_ONLY, 9600, UART_8_BIT, UART_1_STOP_BIT, NO_PARITY, NO_FLOW_CTRL );
+#ifdef TRACKERBOARD
+#ifdef RAK5205_HDC1080
+    // A wakeup must not re-enable UART3 pull-ups on an unpowered receiver.
+    if (GpsIsEnable() && !GpsUart.IsInitialized)
+#endif
+    {
+        UartInit(&GpsUart, GPS_UART, GPS_UART_TX, GPS_UART_RX);
+        UartMcuConfig(&GpsUart, RX_ONLY, 9600, UART_8_BIT, UART_1_STOP_BIT, NO_PARITY, NO_FLOW_CTRL);
+    }
 #endif
     
     if( McuInitialized == false )
@@ -212,7 +218,7 @@ void BoardDeInitMcu( void )
     I2cDeInit(&I2c);
     SX1276IoDeInit( );
     GpioWrite( &SX1276.Xtal, 0 );
-  	UartDeInit(&GpsUart);
+    if (GpsUart.IsInitialized) UartDeInit(&GpsUart);
   	UartDeInit(&Uart1);
 }
 

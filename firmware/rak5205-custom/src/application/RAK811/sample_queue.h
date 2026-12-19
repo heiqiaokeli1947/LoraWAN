@@ -7,7 +7,9 @@
 #define SAMPLE_FRAME_SIZE 40
 
 void SampleQueueInit(void);
-bool SampleQueueEnabled(void);
+uint32_t SampleQueueRuntime(uint32_t generation);
+bool SampleQueueBeginCycle(void);
+void SampleQueueRetrySent(uint32_t id);
 void SampleClockSet(uint32_t utc);
 void SampleClockSetFromPacket(uint32_t utc, uint32_t sample_sequence);
 bool SampleQueuePush(const uint8_t values[SAMPLE_VALUES_SIZE]);

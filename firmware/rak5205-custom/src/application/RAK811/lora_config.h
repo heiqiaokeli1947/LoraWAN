@@ -70,7 +70,8 @@ typedef struct{
     uint16_t up_cnt;
     uint16_t down_cnt;   
     /**Add junhua**/
-    uint8_t  reserv[64];
+    uint8_t  reserv[60];
+    uint8_t  gps_setting[4];  // Reuse reserved bytes without moving the legacy fields.
     uint8_t  lora_mode;
     S_LORAP2P_PARAM   lorap2p_param;
 	
@@ -81,6 +82,11 @@ typedef struct{
 		uint8_t  msg_confirm;
     
 }lora_config_t;
+
+#ifdef RAK5205_HDC1080
+bool GpsConfigEnabled(const lora_config_t *config);
+void SetGpsConfig(lora_config_t *config, bool enabled);
+#endif
 
 typedef struct 
 {bool Running;

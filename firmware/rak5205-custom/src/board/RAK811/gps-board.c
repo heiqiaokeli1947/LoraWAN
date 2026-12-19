@@ -127,12 +127,17 @@ void GpsMcuInit( void )
 #endif
     FifoInit( &GpsUart.FifoRx, GPS_RxBuffer, FIFO_RX_SIZE );
     GpsUart.IrqNotify = GpsMcuIrqNotify;
-    //DelayMs(200);
+#ifdef RAK5205_HDC1080
+    // The first sample after join decides whether GPS should be powered.
+    GpioInit(&GpsUart.Tx, GPS_UART_TX, PIN_ANALOGIC, PIN_PUSH_PULL, PIN_NO_PULL, 0);
+    GpioInit(&GpsUart.Rx, GPS_UART_RX, PIN_ANALOGIC, PIN_PUSH_PULL, PIN_NO_PULL, 0);
+#else
   	GpsMcuStart( );
   	
 #ifndef GPS_PPS     
     UartMcuInit( &GpsUart, GPS_UART, GPS_UART_TX, GPS_UART_RX );
     UartMcuConfig( &GpsUart, RX_ONLY, 9600, UART_8_BIT, UART_1_STOP_BIT, NO_PARITY, NO_FLOW_CTRL );
+#endif
 #endif
     
 }
@@ -141,10 +146,20 @@ void GpsMcuStart( void )
 {
     GpioWrite( &GpsPowerEn, 1 );    // power up the GPS
     GpsMcuEnable = true;
+#if defined(RAK5205_HDC1080) && !defined(GPS_PPS)
+    NmeaStringSize = 0;
+    UartInit(&GpsUart, GPS_UART, GPS_UART_TX, GPS_UART_RX);
+    UartMcuConfig(&GpsUart, RX_ONLY, 9600, UART_8_BIT, UART_1_STOP_BIT, NO_PARITY, NO_FLOW_CTRL);
+#endif
 }
 
 void GpsMcuStop( void )
 {
+#ifdef RAK5205_HDC1080
+    HAL_NVIC_DisableIRQ(USART3_IRQn);
+    if (GpsUart.IsInitialized) UartDeInit(&GpsUart);
+    HAL_NVIC_ClearPendingIRQ(USART3_IRQn);
+#endif
     GpioWrite( &GpsPowerEn, 0 );    // power down the GPS
     GpsMcuEnable = false;
 }

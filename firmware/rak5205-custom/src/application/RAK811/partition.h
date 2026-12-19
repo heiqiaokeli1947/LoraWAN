@@ -25,6 +25,7 @@ typedef enum  {
 
 
 int read_partition(partition_index partition, char *out, uint16_t out_len);
+int write_partition(partition_index partition, char *in, uint16_t in_len);
 
 
 #endif

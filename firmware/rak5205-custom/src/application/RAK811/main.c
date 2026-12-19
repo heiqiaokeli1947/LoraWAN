@@ -69,8 +69,8 @@ int main( void )
 #ifdef TRACKERBOARD
 		BoardInitPeriph();
 #ifdef RAK5205_HDC1080
-		NodeRuntimeInit(power_on);
 		SampleQueueInit();
+		NodeRuntimeInit(power_on);
 #endif
 
 		TimerInit(&atWaitTimer, atWaitTimerEvent);
@@ -105,6 +105,9 @@ int main( void )
 		
 		e_printf("app_interval = %u\r\n", g_lora_config.app_interval);
 		e_printf("gps_stime = %u\r\n", g_lora_config.gps_stime);
+#ifdef RAK5205_HDC1080
+		e_printf("gps_enabled = %u\r\n", (unsigned)GpsConfigEnabled(&g_lora_config));
+#endif
 		e_printf("msg_confirm = %u\r\n", g_lora_config.msg_confirm);
 		e_printf("power_save = %u\r\n", g_lora_config.power_save);
 

@@ -1,4 +1,5 @@
 #include "node_runtime.h"
+#include "sample_queue.h"
 #include "board.h"
 #include "stm32l1xx_hal_flash_ex.h"
 
@@ -71,12 +72,17 @@ void NodeRuntimeInit(bool power_on)
         }
     }
     enabled |= empty;
+    if (enabled && !empty) {
+        uint32_t recovered = SampleQueueRuntime(saved.sequence);
+        if (recovered > saved.seconds) saved.seconds = recovered;
+    }
     last_tick = TimerGetCurrentTime();
     if (enabled && power_on && NodePowerCount() < UINT16_MAX) {
         if (!NodeSetStats(saved.seconds, NodeType(), NodePowerCount() + 1)) enabled = false;
     }
 }
 
+uint32_t NodeRuntimeGeneration(void) { return saved.sequence; }
 bool NodeRuntimeReady(void) { return enabled; }
 uint16_t NodeType(void) { return saved.type_and_boots >> 16; }
 uint16_t NodePowerCount(void) { return saved.type_and_boots & 0xffff; }
