@@ -207,7 +207,7 @@ onUnmounted(() => {
       <p v-if="failed" class="notice" role="alert">无法读取服务端数据，正在重试。当前显示上次获取的数据。</p>
       <div class="page-body">
         <FleetOverview v-if="view.id === 'live' && fleet" :fleet="fleet" :operations="hostData"
-          :summary="summary" :node-warning="alertInfo?.nodeWarning" :node-critical="alertInfo?.nodeCritical"
+          :summary="summary" :limits="alertInfo?.limits" :node-warning="alertInfo?.nodeWarning" :node-critical="alertInfo?.nodeCritical"
           :refresh-key="manualRefresh" @navigate="go" />
         <HistoryMap v-else-if="view.id === 'map' && fleet" :sensors="fleet.sensors" :refresh-key="manualRefresh"
           :gateway-names="fleet.gateways" :initial-device-id="target" @history="go('nodeData', $event)" />

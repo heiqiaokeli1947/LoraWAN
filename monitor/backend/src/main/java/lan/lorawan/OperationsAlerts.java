@@ -11,19 +11,18 @@ import java.util.Map;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.scheduling.annotation.Scheduled;
-import org.springframework.web.bind.annotation.GetMapping;
-import org.springframework.web.bind.annotation.RequestParam;
-import org.springframework.web.bind.annotation.RestController;
+import org.springframework.web.bind.annotation.*;
 
 @org.springframework.context.annotation.Profile("!collector")
 @RestController
 class OperationsAlerts {
-    private static final String COLUMNS = "id, rule_key, source, title, severity, started_at, changed_at, resolved_at";
+    private static final String COLUMNS = "id, rule_key, source, title, severity, started_at, changed_at, resolved_at, acknowledged_at, muted_until, closed_by_mode";
     private final JdbcTemplate database;
     private final Operations operations;
     private final Telemetry telemetry;
     private final int nodeWarning;
     private final int nodeCritical;
+    private volatile Map<String,Integer> reasons = Map.of();
     private final Instant started = Instant.now();
     private final Map<String, Pending> pending = new LinkedHashMap<>();
 
@@ -39,7 +38,7 @@ class OperationsAlerts {
     }
 
     @Scheduled(initialDelay = 20_000, fixedDelay = 30_000)
-    void evaluate() {
+    synchronized void evaluate() {
         var overview = operations.overview();
         var now = overview.time();
         var rules = new LinkedHashMap<String, Rule>();
@@ -49,7 +48,11 @@ class OperationsAlerts {
         if (queue != null && overview.collectorOnline()) {
             check(rules, "inbox-delay", "采集服务", "采集队列积压",
                     queue.oldest() == null ? 0.0 : (now.toEpochMilli()-queue.oldest())/1000.0, 60, 300, 2);
-            check(rules, "inbox-invalid", "采集服务", "存在隔离报文", (double)queue.rejected(), 1, 100, 2);
+            if (queue.recentReasons() != null) {
+                reasons = queue.recentReasons();
+                check(rules, "inbox-invalid", "采集服务", "存在隔离报文",
+                        reasons.values().stream().mapToDouble(Integer::doubleValue).sum(), 1, 100, 1);
+            }
         }
         long storageAge = age(now, overview.storage() == null ? started : overview.storage().time());
         check(rules, "storage-stale", "监控服务", "数据库统计未刷新", (double) storageAge, 90, 180, 1);
@@ -78,7 +81,7 @@ class OperationsAlerts {
                 if (spool.has("lastPush")) check(rules, prefix + "forwarder", gateway.name(), "转发器无上行或统计包",
                         (double)(now.getEpochSecond() - spool.path("lastPush").asLong()), 120, 240, 2);
                 check(rules, prefix + "spool-errors", gateway.name(), "上行副本写入异常",
-                        spool.path("errors").asDouble(), 1, 5, 1);
+                        spool.has("recentErrors") ? spool.path("recentErrors").asDouble() : null, 1, 5, 1);
             }
             check(rules, prefix + "cpu", gateway.name(), "CPU 使用率过高", host.cpu(), 80, 95, 3);
             check(rules, prefix + "memory", gateway.name(), "内存使用率过高", OperationsHistory.memory(host), 80, 90, 3);
@@ -99,13 +102,56 @@ class OperationsAlerts {
             }
         }
         if (brokerOnline) {
+            var limits = limits();
             database.query("SELECT d.dev_eui, d.name, " + Devices.LAST_SEEN_SQL + " FROM devices d", row -> {
+                String id = row.getString(1);
+                var limit = limits.get(id);
                 var last = row.getObject(3, OffsetDateTime.class);
-                if (last != null) check(rules, row.getString(1) + ":device", row.getString(2), "传感器上报中断",
-                        (double) age(now, last.toInstant()), nodeWarning, nodeCritical, 1);
+                if (limit != null && limit.mode() == Mode.ACTIVE && last != null)
+                    check(rules, id + ":device", row.getString(2), "传感器上报中断",
+                            (double) age(now, last.toInstant()), limit.warning(), limit.critical(), 1);
             });
         }
         updateAlerts(rules, now.toEpochMilli());
+    }
+
+    enum Mode { ACTIVE, MAINTENANCE, DISABLED }
+    record Limits(Mode mode, int warning, int critical) {}
+    private Map<String, Limits> limits() {
+        var result = new LinkedHashMap<String, Limits>();
+        database.query("""
+                SELECT d.dev_eui,d.monitoring,c.interval_seconds FROM devices d
+                LEFT JOIN remote_node_config c ON c.device=d.dev_eui
+                """, row -> {
+            int interval = row.getInt(3);
+            result.put(row.getString(1), new Limits(Mode.valueOf(row.getString(2)),
+                    Math.max(nodeWarning, 2*interval+30), Math.max(nodeCritical, 3*interval+60)));
+        });
+        return result;
+    }
+
+    @PutMapping(value="/api/operations/alerts/device/{id}", consumes="application/json")
+    @org.springframework.transaction.annotation.Transactional
+    public synchronized void monitor(@PathVariable String id, @RequestBody Mode mode) {
+        if (database.update("UPDATE devices SET monitoring=? WHERE dev_eui=?", mode.name(), id) != 1)
+            throw new org.springframework.web.server.ResponseStatusException(org.springframework.http.HttpStatus.NOT_FOUND);
+        if (mode != Mode.ACTIVE) {
+            long now = System.currentTimeMillis();
+            database.update("UPDATE operation_alerts SET closed_by_mode=TRUE,resolved_at=?,changed_at=? WHERE rule_key=? AND resolved_at IS NULL",
+                    now, now, id + ":device");
+        }
+    }
+
+    enum Action { ACK, MUTE, UNMUTE }
+    @PutMapping(value="/api/operations/alerts/{id}", consumes="application/json")
+    void action(@PathVariable long id, @RequestBody Action action) {
+        long now = System.currentTimeMillis();
+        int changed = switch (action) {
+            case ACK -> database.update("UPDATE operation_alerts SET acknowledged_at=? WHERE id=? AND resolved_at IS NULL AND acknowledged_at IS NULL", now, id);
+            case MUTE, UNMUTE -> database.update("UPDATE operation_alerts SET muted_until=? WHERE id=? AND resolved_at IS NULL",
+                    action == Action.MUTE ? now + 3600000 : null, id);
+        };
+        if (changed == 0) throw new org.springframework.web.server.ResponseStatusException(org.springframework.http.HttpStatus.CONFLICT);
     }
 
     private void updateAlerts(Map<String, Rule> rules, long now) {
@@ -130,7 +176,7 @@ class OperationsAlerts {
             } else if (rule.level() == Level.OK) {
                 database.update("UPDATE operation_alerts SET resolved_at = ?, changed_at = ? WHERE id = ?", now, now, alert.id());
             } else {
-                database.update("UPDATE operation_alerts SET severity = ?, changed_at = ? WHERE id = ?",
+                database.update("UPDATE operation_alerts SET severity = ?, changed_at = ?, acknowledged_at=NULL, muted_until=NULL WHERE id = ?",
                         rule.level().name(), now, alert.id());
             }
             pending.remove(key);
@@ -149,7 +195,7 @@ class OperationsAlerts {
 
     @GetMapping("/api/operations/alerts/summary")
     AlertCounts counts() {
-        return new AlertCounts(currentSummary(), nodeWarning, nodeCritical);
+        return new AlertCounts(currentSummary(), nodeWarning, nodeCritical, limits());
     }
 
     private Summary currentSummary() {
@@ -157,8 +203,8 @@ class OperationsAlerts {
                     SELECT COUNT(DISTINCT source) AS sources,
                     COUNT(CASE WHEN severity = 'CRITICAL' THEN 1 END) AS critical,
                     COUNT(CASE WHEN severity = 'WARNING' THEN 1 END) AS warning
-                    FROM operation_alerts WHERE resolved_at IS NULL
-                    """, (row, index) -> new Summary(row.getLong(1), row.getLong(2), row.getLong(3)));
+                    FROM operation_alerts WHERE resolved_at IS NULL AND (muted_until IS NULL OR muted_until<=?)
+                    """, (row, index) -> new Summary(row.getLong(1), row.getLong(2), row.getLong(3)), System.currentTimeMillis());
     }
 
     @GetMapping("/api/operations/alerts")
@@ -200,24 +246,26 @@ class OperationsAlerts {
             var rows = query(where + " ORDER BY " + order + ", id DESC LIMIT 20 OFFSET ?", args.toArray());
             var summary = currentSummary();
             var types = database.queryForList("SELECT DISTINCT title FROM operation_alerts ORDER BY title", String.class);
-            return new AlertOverview(rows, current, total, summary, types, stale, nodeWarning, nodeCritical);
+            return new AlertOverview(rows, current, total, summary, types, stale, nodeWarning, nodeCritical, overview.collectorOnline() ? reasons : Map.of());
         } catch (org.springframework.dao.DataAccessException error) {
-            return new AlertOverview(List.of(), page, 0, null, List.of(), true, nodeWarning, nodeCritical);
+            return new AlertOverview(List.of(), page, 0, null, List.of(), true, nodeWarning, nodeCritical, Map.of());
         }
     }
 
     private List<Alert> query(String condition, Object... args) {
         return database.query("SELECT " + COLUMNS + " FROM operation_alerts " + condition,
                 (row, index) -> new Alert(row.getLong(1), row.getString(2), row.getString(3), row.getString(4),
-                        Level.valueOf(row.getString(5)), row.getLong(6), row.getLong(7), row.getObject(8, Long.class)), args);
+                        Level.valueOf(row.getString(5)), row.getLong(6), row.getLong(7), row.getObject(8, Long.class),
+                        row.getObject(9, Long.class), row.getObject(10, Long.class), row.getBoolean(11)), args);
     }
 
     enum Level { OK, WARNING, CRITICAL }
     record Rule(String source, String title, Level level, int samples) {}
     record Pending(Level level, int count) {}
-    record Alert(long id, String key, String source, String title, Level level, long startedAt, long changedAt, Long resolvedAt) {}
+    record Alert(long id, String key, String source, String title, Level level, long startedAt, long changedAt, Long resolvedAt,
+                 Long acknowledgedAt, Long mutedUntil, boolean closedByMode) {}
     record Summary(long sources, long critical, long warning) {}
-    record AlertCounts(Summary summary, int nodeWarning, int nodeCritical) {}
+    record AlertCounts(Summary summary, int nodeWarning, int nodeCritical, Map<String,Limits> limits) {}
     record AlertOverview(List<Alert> rows, int page, long total, Summary summary, List<String> types,
-                         boolean storageStale, int nodeWarning, int nodeCritical) {}
+                         boolean storageStale, int nodeWarning, int nodeCritical, Map<String,Integer> recentReasons) {}
 }

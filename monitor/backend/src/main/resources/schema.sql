@@ -71,3 +71,8 @@ INSERT INTO devices (dev_eui, name, port) SELECT '02f3421a2be96f46', '传感器 
     WHERE NOT EXISTS (SELECT 1 FROM devices WHERE dev_eui = '02f3421a2be96f46');
 INSERT INTO devices (dev_eui, name, port) SELECT '026a9d827ce06b32', '传感器 03', 'COM3 · 新板'
     WHERE NOT EXISTS (SELECT 1 FROM devices WHERE dev_eui = '026a9d827ce06b32');
+
+ALTER TABLE devices ADD COLUMN IF NOT EXISTS monitoring VARCHAR(16) DEFAULT 'ACTIVE' NOT NULL;
+ALTER TABLE operation_alerts ADD COLUMN IF NOT EXISTS acknowledged_at BIGINT;
+ALTER TABLE operation_alerts ADD COLUMN IF NOT EXISTS muted_until BIGINT;
+ALTER TABLE operation_alerts ADD COLUMN IF NOT EXISTS closed_by_mode BOOLEAN DEFAULT FALSE NOT NULL;

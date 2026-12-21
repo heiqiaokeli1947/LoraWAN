@@ -52,6 +52,13 @@ const number = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 2 })
 const scaled = value => number.format(value / activeMetric.value[3])
 const label = value => `${scaled(value)} ${activeMetric.value[2]}`
 const clock = timestamp => date.format(timestamp)
+function elapsed(alert) {
+  const minutes = Math.floor(((alert.resolvedAt || Date.now()) - alert.startedAt)/60000)
+  if (minutes < 1) return '不足 1 分钟'
+  if (minutes >= 1440) return Math.floor(minutes / 1440) + ' 天 ' + Math.floor(minutes % 1440 / 60) + ' 小时'
+  if (minutes >= 60) return Math.floor(minutes / 60) + ' 小时 ' + minutes % 60 + ' 分钟'
+  return minutes + ' 分钟'
+}
 const duration = seconds => seconds % 60 === 0 ? `${seconds / 60} 分钟` : `${seconds} 秒`
 const alertGroups = computed(() => {
   const groups = new Map()
@@ -189,6 +196,36 @@ async function loadTrend() {
   }
 }
 
+const acting = ref(null)
+const actionError = ref('')
+async function changeAlert(alert, action) {
+  if (acting.value) return
+  acting.value = alert.id
+  actionError.value = ''
+  try {
+    const result = await fetch('/api/operations/alerts/' + alert.id, {
+      method:'PUT', headers:{'Content-Type':'application/json'}, body:JSON.stringify(action),
+      signal:AbortSignal.timeout(15000)
+    })
+    if (!result.ok) throw new Error()
+  } catch {
+    actionError.value = '操作未确认，请核对刷新后的告警状态。'
+  } finally {
+    await loadAlerts()
+    acting.value = null
+  }
+}
+function advice(key) {
+  if (key.endsWith(':device')) return '检查供电与入网。计划离线可在设备管理中切换为维护。'
+  if (key.endsWith(':offline')) return '检查网关供电、网络和采集心跳。'
+  if (key.endsWith(':spool-errors')) return '检查缓存容量、磁盘空间及 SQLite 写入日志。'
+  if (key === 'inbox-invalid') return '核对会话、帧完整性与报文格式。隔离副本不等于采样丢失。'
+  if (key === 'broker') return '检查 MQTT 和采集进程。'
+  return '在运维监控中查看对应指标的趋势和采集时间。'
+}
+const muted = a => a.mutedUntil > Date.now()
+const reasonNames = {MissingSession:'缺少会话', 'Invalid MIC':'完整性校验失败', 'Invalid capture time':'采集时间异常',
+  'Unsupported port':'不支持的端口', 'Empty frame':'空帧', 'Invalid uplink':'无效上行', IllegalArgumentException:'参数或格式异常'}
 async function loadAlerts() {
   alertRequest?.abort()
   const request = new AbortController()
@@ -252,7 +289,7 @@ onUnmounted(() => {
       <h2>告警记录</h2>
       <div class="alert-toggles">
         <button type="button" :aria-pressed="!showResolved" @click="showResolved = false">当前</button>
-        <button type="button" :aria-pressed="showResolved" @click="showResolved = true">已恢复</button>
+        <button type="button" :aria-pressed="showResolved" @click="showResolved = true">已结束</button>
       </div>
     </header>
     <div v-if="alerts?.summary" class="alert-totals">
@@ -271,6 +308,8 @@ onUnmounted(() => {
         <option :value="30">近三十天</option></select></label>
       <div><button type="submit" :disabled="alertBusy">查询</button></div>
     </form>
+    <p v-if="actionError" class="notice" role="alert">{{ actionError }}</p>
+    <small>确认仅标记已知晓。静默期间保留记录并从顶部计数中排除，级别变化会重新提醒。</small>
     <p v-if="alertBusy" role="status"><span class="loading-spinner" aria-hidden="true"></span>正在读取告警…</p>
     <p v-if="alertError || alerts?.storageStale" class="notice" role="status">告警数据暂时无法完整刷新，请核查数据库状态。</p>
     <p v-else-if="!alertBusy && !alertGroups.length" role="status">没有符合条件的告警。</p>
@@ -280,9 +319,22 @@ onUnmounted(() => {
         <ul class="alert-list">
       <li v-for="alert in group" :key="alert.id">
         <span class="alert-level" :class="alert.level.toLowerCase()">{{ alert.level === 'CRITICAL' ? '严重' : '警告' }}</span>
-        <div><strong>{{ alert.title }}</strong><small>{{ alert.source }}</small></div>
+        <div class="alarm-info"><strong>{{ alert.source }}</strong>
+          <small>{{ alert.title }} · 持续 {{ elapsed(alert) }}</small>
+          <small v-if="!alert.resolvedAt">{{ advice(alert.key) }}</small>
+          <small v-if="!alert.resolvedAt && alert.key === 'inbox-invalid'">近 15 分钟
+            <span v-for="(n, reason) in alerts.recentReasons" :key="reason">{{ reasonNames[reason] || reason }} × {{ n }}　</span>
+          </small>
+          <small v-if="alert.acknowledgedAt">已确认 · {{ clock(alert.acknowledgedAt) }}</small>
+          <small v-if="!alert.resolvedAt && muted(alert)">静默至 {{ clock(alert.mutedUntil) }}</small>
+        </div>
+        <template v-if="!alert.resolvedAt">
+          <span v-if="acting === alert.id" class="loading-spinner" role="status" aria-label="正在处理"></span>
+          <button v-if="!alert.acknowledgedAt" :disabled="!!acting" @click="changeAlert(alert,'ACK')">确认</button>
+          <button :disabled="!!acting" @click="changeAlert(alert, muted(alert)?'UNMUTE':'MUTE')">{{ muted(alert)?'取消静默':'静默 1 小时' }}</button>
+        </template>
         <button v-if="alert.key.endsWith(':device')" class="text-action" @click="emit('history', alert.key.split(':')[0])">查看数据</button>
-        <small>{{ alert.resolvedAt ? '恢复于 ' + clock(alert.resolvedAt) : '开始于 ' + clock(alert.startedAt) }}</small>
+        <small>{{ alert.resolvedAt ? (alert.closedByMode ? '监控关闭于 ' : '恢复于 ') + clock(alert.resolvedAt) : '开始于 ' + clock(alert.startedAt) }}</small>
       </li>
         </ul>
       </details>
@@ -294,8 +346,8 @@ onUnmounted(() => {
     </div>
     <details>
       <summary>告警规则</summary>
-      <p>网关采集达到 90 秒未更新发出警告，180 秒为严重。曾上报的传感器
-        {{ duration(alerts?.nodeWarning ?? 300) }}警告，{{ duration(alerts?.nodeCritical ?? 900) }}为严重。MQTT 中断按严重告警处理。</p>
+      <p>网关采集达到 90 秒未更新发出警告，180 秒为严重。节点警告阈值取 2 个上报周期加 30 秒与以下下限的较大值，严重取 3 个周期加 60 秒与对应下限的较大值。下限为
+        {{ duration(alerts?.nodeWarning ?? 300) }}警告，{{ duration(alerts?.nodeCritical ?? 900) }}为严重。未确认周期时使用下限。近 15 分钟内副本异常达到 1 / 5 次、隔离达到 1 / 100 条分别触发警告和严重。</p>
       <p>CPU 使用率 80% / 95%，内存和磁盘 80% / 90%，Wi‑Fi −75 / −85 dBm，LoRa RSSI −115 / −125 dBm。资源和信号规则连续 3 次评估满足同一级别后生效，评估间隔约 30 秒。</p>
     </details>
   </article>
@@ -386,7 +438,7 @@ h2 { margin: 0; }
 .alert-toggles button[aria-pressed=true] { background: #164943; color: #fff; }
 .alert-list { list-style: none; padding: 0; }
 .alert-list li { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; border-top: 1px solid #deebe8; padding: 9px 0; }
-.alert-list li div { flex: 1; }
+.alert-list li div { flex: 1 1 230px; overflow-wrap:anywhere; }
 .alert-list li div small { display: block; margin-top: 3px; }
 .alert-level { font-size: .82rem; padding: 4px 8px; border-radius: 12px; }
 .critical { background: #fce8e6; color: #94321f; }

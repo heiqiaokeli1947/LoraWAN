@@ -47,7 +47,7 @@ class ReliabilityTest(unittest.TestCase):
             # Queue the request before starting the relay, with no host state files.
             packet = bytes([2, 12, 34, 0]) + bytes.fromhex(gateway) + b'{}'
             forwarder.sendto(packet, listener.getsockname())
-            thread = threading.Thread(target=spool.serve, args=(listener, upstream, gateway, "localhost", b""), daemon=True)
+            thread = threading.Thread(target=lambda *args: self.assertRaises(RuntimeError, spool.serve, *args), args=(listener, upstream, gateway, "localhost", b""), daemon=True)
             thread.start()
             try:
                 self.assertTrue(saving.wait(2))
@@ -60,6 +60,22 @@ class ReliabilityTest(unittest.TestCase):
             finally:
                 release.set()
                 thread.join(2)
+
+    def test_busy_retry_and_receipt(self):
+        with tempfile.TemporaryDirectory() as temp, patch.object(spool, "ROOT", Path(temp)):
+            db = spool.database()
+            lock = spool.database()
+            lock.execute("BEGIN IMMEDIATE")
+            with patch.object(spool.time, "sleep", side_effect=lambda _: lock.rollback()) as retry:
+                spool.commit_batch(db, [{"time": 1}, {"time": 2}], [])
+                retry.assert_called_once()
+            done = threading.Event()
+            spool.commit_batch(db, [], [([(1,)], done)])
+            self.assertTrue(done.is_set())
+            self.assertEqual(db.execute("SELECT received FROM frames").fetchall(), [(2,)])
+            self.assertEqual(db.execute("SELECT sent FROM counters").fetchone(), (1,))
+            db.close()
+            lock.close()
 
     def test_filter_application_only(self):
         eui = "0011223344556677"

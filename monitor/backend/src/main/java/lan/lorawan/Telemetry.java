@@ -179,7 +179,11 @@ public class Telemetry {
                 boolean reject = error instanceof IllegalArgumentException || error instanceof java.nio.BufferUnderflowException
                         || error instanceof com.fasterxml.jackson.core.JsonProcessingException
                         || (error instanceof ArchiveReader.MissingSession && entry.attempts() >= 8);
-                journal.fail(entry, error.getClass().getSimpleName(), reject);
+                String reason = error.getClass().getSimpleName();
+                if (error instanceof IllegalArgumentException && java.util.Set.of("Invalid MIC", "Invalid uplink",
+                        "Invalid capture time", "Empty frame", "Unsupported port").contains(String.valueOf(error.getMessage())))
+                    reason = error.getMessage();
+                journal.fail(entry, reason, reject);
                 if (reject || entry.attempts() == 0) LOG.warn("Inbox record {} {}: {}", entry.id(),
                         reject ? "quarantined" : "will retry", error.getClass().getSimpleName());
                 if (error instanceof org.springframework.dao.DataAccessException || error instanceof SQLException) break;

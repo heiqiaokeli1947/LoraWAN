@@ -10,7 +10,7 @@ import TrafficChart from './TrafficChart.vue'
 const SensorDetail = defineAsyncComponent(() => import('./SensorDetail.vue'))
 const props = defineProps({
   fleet: Object, operations: Object, summary: Object, refreshKey: Number,
-  nodeWarning: {type:Number, default:300}, nodeCritical: {type:Number, default:900}
+  limits: Object, nodeWarning: {type:Number, default:300}, nodeCritical: {type:Number, default:900}
 })
 const emit = defineEmits(['navigate'])
 const selected = ref(null)
@@ -19,18 +19,18 @@ const filter = ref('all')
 const order = ref('status')
 const page = ref(1)
 const pageSize = 12
-const statuses = { all: '全部', recent: '近期上报', delayed: '上报延迟', stale: '上报中断', waiting: '等待上报' }
+const statuses = { all: '全部', recent: '近期上报', delayed: '上报延迟', stale: '上报中断', waiting: '等待上报', MAINTENANCE: '维护中', DISABLED: '监控停用' }
 const fmt = new Intl.DateTimeFormat('zh-CN', { timeZone: 'Asia/Shanghai', month: '2-digit', day: '2-digit' })
 const now = computed(() => Date.parse(props.fleet.time))
 function state(node) {
+  const limit = props.limits?.[node.device.id]
+  if (limit && limit.mode !== 'ACTIVE') return limit.mode
   if (!node.lastSeen) return 'waiting'
   const age = (now.value - Date.parse(node.lastSeen)) / 1000
-  return age >= props.nodeCritical ? 'stale' : age >= props.nodeWarning ? 'delayed' : 'recent'
+  return age >= (limit?.critical ?? props.nodeCritical) ? 'stale' : age >= (limit?.warning ?? props.nodeWarning) ? 'delayed' : 'recent'
 }
-const windowLabel = computed(() => props.nodeWarning % 60
-  ? props.nodeWarning + ' 秒' : props.nodeWarning / 60 + ' 分钟')
 const counts = computed(() => {
-  const result = { all: props.fleet.sensors.length, recent: 0, delayed: 0, stale: 0, waiting: 0 }
+  const result = { all: props.fleet.sensors.length, recent: 0, delayed: 0, stale: 0, waiting: 0, MAINTENANCE: 0, DISABLED: 0 }
   for (const node of props.fleet.sensors) result[state(node)]++
   return result
 })
@@ -41,7 +41,7 @@ const filtered = computed(() => {
     [node.device.name, node.device.id, node.device.port].some(v => v?.toLowerCase().includes(term)))
   if (order.value === 'name') return rows
   if (order.value === 'status') {
-    const rank = { recent: 0, delayed: 1, stale: 2, waiting: 3 }
+    const rank = { recent: 0, delayed: 1, stale: 2, waiting: 3, MAINTENANCE: 4, DISABLED: 5 }
     return rows.sort((a, b) => rank[state(a)] - rank[state(b)])
   }
   return rows.sort((a, b) => (Date.parse(b.lastSeen) || 0) - (Date.parse(a.lastSeen) || 0))
@@ -72,7 +72,7 @@ function drill(view, id) {
       <button class="kpi primary-kpi" @click="filter = 'recent'; search = ''; $refs.directory.scrollIntoView()">
         <span><Cpu/>近期上报节点</span>
         <strong>{{ counts.recent }} <small>/ {{ counts.all }}</small></strong>
-        <small>最近 {{ windowLabel }}内有上报</small>
+        <small>按各节点上报周期判断</small>
       </button>
       <button class="kpi" @click="emit('navigate','operations')">
         <span><RadioTower/>在线网关</span>

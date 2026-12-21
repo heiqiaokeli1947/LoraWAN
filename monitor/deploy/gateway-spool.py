@@ -8,6 +8,9 @@ import logging
 import os
 from pathlib import Path
 import re
+import queue
+import signal
+from collections import deque
 import select
 import socket
 import sqlite3
@@ -22,7 +25,7 @@ PORTS = {2, 3, 4, 5, 6, 8, 22}
 
 
 def database():
-    db = sqlite3.connect(str(ROOT / "frames.db"), timeout=0.05)
+    db = sqlite3.connect(str(ROOT / "frames.db"), timeout=0.4)
     db.execute("PRAGMA journal_mode=WAL")
     db.execute("PRAGMA synchronous=FULL")
     db.executescript("""
@@ -87,8 +90,8 @@ def send(broker, topic, key, rows):
     return False
 
 
-def drain(eui, broker, key):
-    db = database()
+def drain(eui, broker, key, jobs):
+    db = sqlite3.connect("file:" + str(ROOT / "frames.db") + "?mode=ro", uri=True)
     delay = 1
     while True:
         try:
@@ -98,10 +101,9 @@ def drain(eui, broker, key):
                 time.sleep(3)
                 continue
             if send(broker, "monitor/gateway/" + eui, key, rows):
-                with db:
-                    db.executemany("DELETE FROM frames WHERE id=?", [(r[0],) for r in rows])
-                    db.execute("UPDATE counters SET sent=sent+?,last_ack=?",
-                               (len(rows), int(time.time())))
+                done = threading.Event()
+                jobs.put((rows, done))
+                done.wait()
                 delay = 1
                 continue
         except (OSError, sqlite3.Error, subprocess.SubprocessError):
@@ -130,17 +132,93 @@ def relay_replies(upstream, listener, peers):
             time.sleep(0.05)
 
 
-def serve(listener, upstream, eui, broker, key):
+def commit_batch(db, records, receipts):
+    for attempt in range(4):
+        try:
+            if not receipts:
+                save(db, records)
+            for rows, done in receipts:
+                with db:
+                    db.execute("BEGIN IMMEDIATE")
+                    db.executemany("DELETE FROM frames WHERE id=?", [(r[0],) for r in rows])
+                    db.execute("UPDATE counters SET sent=sent+?,last_ack=?", (len(rows), int(time.time())))
+                done.set()
+            return
+        except sqlite3.OperationalError as exc:
+            if attempt == 3 or not any(word in str(exc) for word in ("locked", "busy")):
+                raise
+            time.sleep(0.05 * (2 ** attempt))
+
+
+
+def journal(jobs, state, ready):
     db = database()
+    ready.set()
+    recent = deque(maxlen=10000)
+    updated = errors = 0
+    previous_drops = db.execute("SELECT dropped FROM counters").fetchone()[0] if db else 0
+    while True:
+        try:
+            item = jobs.get(timeout=1)
+        except queue.Empty:
+            item = []
+        if item is None:
+            db.close()
+            return
+        receipts = [item] if isinstance(item, tuple) else []
+        records = [] if receipts else item
+        try:
+            commit_batch(db, records, receipts)
+        except sqlite3.Error:
+            errors += 1
+            recent.append(time.monotonic())
+            logging.exception("Journal transaction failed")
+            for _, done in receipts:
+                done.set()  # rows remain durable and will be sent again
+        if time.monotonic() >= updated:
+            updated = time.monotonic() + 5
+            if state["failed"] > state["seen"]:
+                recent.extend([time.monotonic()] * min(10000, state["failed"] - state["seen"]))
+                state["seen"] = state["failed"]
+            while recent and recent[0] <= time.monotonic() - 900:
+                recent.popleft()
+            try:
+                n, oldest = db.execute("SELECT n,(SELECT received FROM frames ORDER BY id LIMIT 1) FROM depth").fetchone()
+                sent, dropped, ack = db.execute("SELECT sent,dropped,last_ack FROM counters").fetchone()
+                if previous_drops is not None and dropped > previous_drops:
+                    recent.extend([time.monotonic()] * min(10000, dropped - previous_drops))
+                previous_drops = dropped
+                status = dict(time=int(time.time()), pending=n, capacity=LIMIT, oldest=oldest,
+                              forwarded=sent, dropped=dropped, errors=errors + state["seen"], recentErrors=len(recent),
+                              lastAck=ack, lastPush=state["push"])
+                path = Path("/run/lorawan-gateway-spool/status.json")
+                path.with_suffix(".new").write_text(json.dumps(status))
+                path.with_suffix(".new").replace(path)
+            except (sqlite3.Error, OSError):
+                logging.exception("Spool health unavailable")
+
+
+def serve(listener, upstream, eui, broker, key):
+    jobs = queue.Queue(512)
+    ready = threading.Event()
+    state = dict(push=int(time.time()), failed=0, seen=0)
+    writer = threading.Thread(target=journal, args=(jobs, state, ready), daemon=True)
+    writer.start()
+    if not ready.wait(10):
+        raise RuntimeError("Cannot open journal")
+    stop = threading.Event()
+    if threading.current_thread() is threading.main_thread():
+        signal.signal(signal.SIGTERM, lambda *_: stop.set())
     peers = {}
     replies = threading.Thread(target=relay_replies, args=(upstream, listener, peers), daemon=True)
-    worker = threading.Thread(target=drain, args=(eui, broker, key), daemon=True)
+    worker = threading.Thread(target=drain, args=(eui, broker, key, jobs), daemon=True)
     replies.start()
     worker.start()
-    errors = 0
-    last_push = int(time.time())
-    updated = 0
-    while worker.is_alive() and replies.is_alive():
+    while worker.is_alive() and replies.is_alive() and writer.is_alive():
+        if stop.is_set():
+            jobs.put(None)
+            writer.join(25)
+            return
         if select.select([listener], [], [], 2)[0]:
             packet, src = listener.recvfrom(65535)
             if src[0] != "127.0.0.1" or len(packet) < 12 or packet[4:12].hex() != eui:
@@ -148,7 +226,7 @@ def serve(listener, upstream, eui, broker, key):
             received = int(time.time()*1000)
             if packet[3] == 0:
                 peers[1] = src
-                last_push = received // 1000
+                state["push"] = received // 1000
             elif packet[3] == 2:
                 peers[3] = peers[4] = src
             try:
@@ -158,22 +236,10 @@ def serve(listener, upstream, eui, broker, key):
                 logging.exception("Local Gateway Bridge unavailable")
             if packet[3] == 0:
                 try:
-                    save(db, list(frames(packet, eui, received)))
-                except (ValueError, TypeError, AttributeError, sqlite3.Error):
-                    errors += 1
+                    jobs.put_nowait(list(frames(packet, eui, received)))
+                except (ValueError, TypeError, AttributeError, queue.Full):
+                    state["failed"] += 1
                     logging.exception("Could not journal uplink")
-        if time.monotonic() >= updated:
-            updated = time.monotonic() + 5
-            try:
-                n, oldest = db.execute("SELECT n,(SELECT received FROM frames ORDER BY id LIMIT 1) FROM depth").fetchone()
-                sent, dropped, ack = db.execute("SELECT sent,dropped,last_ack FROM counters").fetchone()
-                status = dict(time=int(time.time()), pending=n, capacity=LIMIT, oldest=oldest,
-                              forwarded=sent, dropped=dropped, errors=errors, lastAck=ack, lastPush=last_push)
-                path = Path("/run/lorawan-gateway-spool/status.json")
-                path.with_suffix(".new").write_text(json.dumps(status))
-                path.with_suffix(".new").replace(path)
-            except (sqlite3.Error, OSError):
-                logging.exception("Spool health unavailable")
     raise RuntimeError("Archive worker stopped")
 
 

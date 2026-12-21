@@ -103,12 +103,15 @@ final class IngressJournal {
     }
 
     synchronized Status status() {
+        var reasons = new java.util.TreeMap<String, Integer>();
+        db.query("SELECT failure,COUNT(*) FROM inbox WHERE due=-1 AND received>=? GROUP BY failure",
+                row -> { reasons.put(row.getString(1), row.getInt(2)); }, System.currentTimeMillis()-900000);
         return db.queryForObject("""
                 SELECT COUNT(*) FILTER (WHERE due>=0), COUNT(*) FILTER (WHERE due=-1),
                        COUNT(*) FILTER (WHERE due>0), MIN(received) FILTER (WHERE due>=0)
                 FROM inbox
                 """, (r,i) -> new Status(Instant.now(), r.getInt(1), r.getInt(2), r.getInt(3),
-                        r.getObject(4, Long.class), limit, written, restored, duplicates, lastWrite));
+                        r.getObject(4, Long.class), limit, written, restored, duplicates, lastWrite, reasons));
     }
 
     @PreDestroy
@@ -116,5 +119,5 @@ final class IngressJournal {
 
     record Entry(long id, String topic, byte[] body, long received, int attempts) {}
     record Status(Instant time, int pending, int rejected, int retrying, Long oldest, int capacity,
-                  long written, long restored, long duplicates, Instant lastWrite) {}
+                  long written, long restored, long duplicates, Instant lastWrite, java.util.Map<String,Integer> recentReasons) {}
 }

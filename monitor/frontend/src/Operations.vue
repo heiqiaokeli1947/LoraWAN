@@ -72,7 +72,7 @@ onUnmounted(() => { mounted = false; clearTimeout(timer); request?.abort() })
           <dl class="ops-stats">
             <div><dt>待入库 / 容量</dt><dd>{{ count.format(overview.collector.pending) }} / {{ count.format(overview.collector.capacity) }}</dd></div>
             <div><dt>最早等待</dt><dd>{{ oldestAge(overview.collector.oldest, overview.collector.time) }}</dd></div>
-            <div><dt>重试中 / 已隔离</dt><dd :class="{ danger: overview.collector.rejected }">{{ overview.collector.retrying }} / {{ overview.collector.rejected }}</dd></div>
+            <div><dt>重试中 / 已隔离</dt><dd :class="{ danger: Object.keys(overview.collector.recentReasons || {}).length }">{{ overview.collector.retrying }} / {{ overview.collector.rejected }}</dd></div>
             <div><dt>已入库</dt><dd>{{ count.format(overview.collector.written) }}</dd></div>
             <div><dt>其中历史补入</dt><dd>{{ count.format(overview.collector.restored) }}</dd></div>
             <div><dt>已去重</dt><dd>{{ count.format(overview.collector.duplicates) }}</dd></div>
@@ -119,7 +119,7 @@ onUnmounted(() => { mounted = false; clearTimeout(timer); request?.abort() })
                 <div><dt>待确认副本 / 容量</dt><dd>{{ count.format(gateway.host.spool.pending) }} / {{ count.format(gateway.host.spool.capacity) }}</dd></div>
                 <div><dt>最早等待</dt><dd>{{ oldestAge(gateway.host.spool.oldest, gateway.host.time) }}</dd></div>
                 <div><dt>主机已确认副本</dt><dd>{{ count.format(gateway.host.spool.forwarded) }}</dd></div>
-                <div><dt>溢出 / 写入异常</dt><dd :class="{ danger: gateway.host.spool.dropped || gateway.host.spool.errors }">{{ gateway.host.spool.dropped }} / {{ gateway.host.spool.errors }}</dd></div>
+                <div><dt>累计溢出 / 本次启动写入异常</dt><dd :class="{ danger: gateway.host.spool.recentErrors }">{{ gateway.host.spool.dropped }} / {{ gateway.host.spool.errors }}</dd></div>
               </template>
               <div v-else><dt>本地缓存</dt><dd>{{ gateway.host.spool ? '心跳超时' : '暂无状态' }}</dd></div>
               <div><dt>接收 / 发送速率</dt><dd>{{ rate(gateway.host.network?.rxBytesPerSecond) }} / {{ rate(gateway.host.network?.txBytesPerSecond) }}</dd></div>

@@ -50,6 +50,21 @@ async function request(path = '', options) {
   return response
 }
 
+async function setMonitoring(device, event) {
+  const mode = event.target.value
+  event.target.value = device.monitoring
+  await run(async () => {
+    const result = await fetch('/api/operations/alerts/device/' + device.id, {
+      method: 'PUT', headers: {'Content-Type':'application/json'}, body: JSON.stringify(mode),
+      signal: AbortSignal.timeout(15000)
+    })
+    if (!result.ok) throw new Error('监控状态更新失败，请刷新重试。')
+    device.monitoring = mode
+    devices.value = [...devices.value]
+    notice.value = '监控状态已更新，节点采集和历史数据不受影响。'
+  }, '正在更新监控状态…')
+}
+
 async function refresh() {
   devices.value = await (await request()).json()
   try {
@@ -195,9 +210,12 @@ onUnmounted(() => clearInterval(refreshTimer))
     <p v-if="!panel && error" class="notice" role="alert">{{ error }}</p>
     <p v-if="!panel && (busy || notice)" class="empty" role="status"><span v-if="busy" class="loading-spinner"></span>{{ busy || notice }}</p>
     <div class="table-wrap"><table class="directory-table">
-      <thead><tr><th>设备名称 / DevEUI</th><th>类型码</th><th>备注</th><th>最后上报（北京时间）</th><th>操作</th></tr></thead>
+      <thead><tr><th>设备名称 / DevEUI</th><th>中断告警</th><th>类型码</th><th>备注</th><th>最后上报（北京时间）</th><th>操作</th></tr></thead>
       <tbody><tr v-for="device in visible" :key="device.id">
         <td><strong>{{ shortName(device) }}</strong><small>{{ device.id.toUpperCase() }}</small></td>
+        <td><select :aria-label="shortName(device) + ' 中断告警'" :value="device.monitoring" :disabled="!!busy" @change="setMonitoring(device,$event)">
+          <option value="ACTIVE">启用</option><option value="MAINTENANCE">维护中</option><option value="DISABLED">停用</option>
+        </select></td>
         <td>{{ device.deviceType != null ? '0x' + device.deviceType.toString(16).toUpperCase().padStart(4, '0') : '未设置' }}</td>
         <td>{{ device.port || '—' }}</td>
         <td>{{ device.lastSeen ? format.format(new Date(device.lastSeen)) : '等待上报' }}</td>
